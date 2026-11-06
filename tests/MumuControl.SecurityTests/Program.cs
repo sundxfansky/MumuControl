@@ -218,6 +218,7 @@ try
     bool refused = false; try { manager.SetEnabled(false); } catch (InvalidOperationException) { refused = true; }
     Check(refused && fakeRegistry.Value as string == "externally modified", "startup preserves unexpected external entry");
     Check(!new StartupManager(Path.Combine(directory, "dotnet.exe"), fakeRegistry).GetStatus().Supported, "startup refuses development host");
+    await MultiUserTests.RunAsync(Check);
     Console.WriteLine($"{checks}/{checks} security checks passed.");
 }
 finally

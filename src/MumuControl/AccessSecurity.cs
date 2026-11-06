@@ -13,6 +13,9 @@ namespace MumuControl;
 public sealed class AccessSecurity : IDisposable
 {
     private const int HashIterations = 600_000;
+    // 100 users with 200 six-digit indexes each remain well below this limit,
+    // including the indented JSON used by AppJson.
+    private const int MaxDocumentBytes = 1024 * 1024;
     private static readonly TimeSpan IdleLifetime = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan AbsoluteLifetime = TimeSpan.FromHours(12);
     private readonly string _directory;
@@ -31,9 +34,9 @@ public sealed class AccessSecurity : IDisposable
     /// Requests on the loopback management port need no password. They share this one in-memory
     /// session; its token is still required on writes (CSRF) and changes on every restart.
     /// </summary>
-    public AccessSession LocalSession { get; } = new(NewToken(), NewToken(), true, "127.0.0.1", DateTimeOffset.UtcNow, DateTimeOffset.MaxValue);
-    public bool Initialized { get { lock (_sync) return _document.Username is not null; } }
-    public bool RemoteEnabled { get { lock (_sync) return _document.RemoteEnabled && _document.Username is not null; } }
+    public AccessSession LocalSession { get; } = new(NewToken(), NewToken(), true, "127.0.0.1", DateTimeOffset.UtcNow, DateTimeOffset.MaxValue, null, "", true);
+    public bool Initialized { get { lock (_sync) return _document.Users.Count > 0; } }
+    public bool RemoteEnabled { get { lock (_sync) return _document.RemoteEnabled && _document.Users.Count > 0; } }
     public int RemotePort { get { lock (_sync) return _document.RemotePort; } }
     public string PublicOrigin { get { lock (_sync) return _document.PublicOrigin; } }
 
@@ -54,19 +57,80 @@ public sealed class AccessSecurity : IDisposable
 
     private AccessDocument Load()
     {
-        if (new FileInfo(_path).Length > 16 * 1024) throw new InvalidDataException("安全配置文件无效。");
-        var data = JsonSerializer.Deserialize<AccessDocument>(File.ReadAllText(_path), Core.AppJson.Options) ?? throw new InvalidDataException("安全配置文件为空。");
-        if (data.Version != 1 || data.RemotePort is < 1024 or > 65535 || data.Username is null || data.Iterations != HashIterations)
-            throw new InvalidDataException("安全配置文件无效，请在本机恢复备份。");
-        ValidateCredentials(data.Username, "Recovery123456");
-        try { data = data with { PublicOrigin = NormalizePublicOrigin(data.PublicOrigin) }; }
-        catch (ArgumentException ex) { throw new InvalidDataException("公开访问地址配置无效。", ex); }
-        try { if (Convert.FromBase64String(data.Salt).Length != 16 || Convert.FromBase64String(data.PasswordHash).Length != 32) throw new FormatException(); }
-        catch (FormatException ex) { throw new InvalidDataException("账户验证数据无效。", ex); }
-        return data;
+        try
+        {
+            using var input = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (input.Length is <= 0 or > MaxDocumentBytes) throw new InvalidDataException("安全配置文件大小无效。");
+            using var json = JsonDocument.Parse(input);
+            if (json.RootElement.ValueKind != JsonValueKind.Object
+                || !json.RootElement.TryGetProperty("version", out var versionValue)
+                || versionValue.ValueKind != JsonValueKind.Number || !versionValue.TryGetInt32(out var version) || version is not (1 or 2))
+                throw new InvalidDataException("不支持的安全配置版本。");
+
+            AccessDocument data;
+            if (version == 1)
+            {
+                var legacy = json.RootElement.Deserialize<LegacyAccessDocument>(Core.AppJson.Options)
+                    ?? throw new InvalidDataException("安全配置文件为空。");
+                ValidateCredentials(legacy.Username!, "Recovery123456");
+                ValidateHash(legacy.Salt, legacy.PasswordHash, legacy.Iterations);
+                var admin = new AccessUser
+                {
+                    Id = NewToken()[..24], Username = legacy.Username!, Salt = legacy.Salt,
+                    PasswordHash = legacy.PasswordHash, Iterations = legacy.Iterations, IsAdmin = true
+                };
+                data = new AccessDocument
+                {
+                    Users = [admin], RemoteEnabled = legacy.RemoteEnabled, RemotePort = legacy.RemotePort,
+                    PublicOrigin = legacy.PublicOrigin
+                };
+            }
+            else data = json.RootElement.Deserialize<AccessDocument>(Core.AppJson.Options)
+                ?? throw new InvalidDataException("安全配置文件为空。");
+
+            ValidateDocument(data);
+            data = data with { PublicOrigin = NormalizePublicOrigin(data.PublicOrigin) };
+            // Close the source before atomically replacing it on Windows.
+            input.Dispose();
+            if (version == 1) Save(data);
+            return data;
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or FormatException)
+        {
+            throw new InvalidDataException("安全配置文件无效，请在本机恢复备份。", ex);
+        }
     }
 
-    /// <summary>Creates the account used by remote access. Local access never needs it.</summary>
+    private static void ValidateDocument(AccessDocument data)
+    {
+        if (data.Version != 2 || data.RemotePort is < 1024 or > 65535 || data.PublicOrigin is null
+            || data.Users is null || data.Users.Count is < 1 or > 100)
+            throw new InvalidDataException("安全配置文件无效，请在本机恢复备份。");
+        foreach (var user in data.Users)
+        {
+            if (user is null || string.IsNullOrWhiteSpace(user.Id) || user.Id.Length > 64 || user.Id.Any(char.IsControl)
+                || user.SimulatorIndexes is null || user.SimulatorIndexes.Length > 200
+                || user.SimulatorIndexes.Any(i => i is < 0 or > 100000)
+                || user.SimulatorIndexes.Distinct().Count() != user.SimulatorIndexes.Length)
+                throw new InvalidDataException("安全配置中的用户无效。");
+            ValidateCredentials(user.Username, "Recovery123456");
+            ValidateHash(user.Salt, user.PasswordHash, user.Iterations);
+        }
+        if (!data.Users[0].IsAdmin || data.Users[0].Disabled || data.Users[0].SimulatorIndexes.Length != 0
+            || data.Users.Count(u => u.IsAdmin) != 1
+            || data.Users.Select(u => u.Username).Distinct(StringComparer.OrdinalIgnoreCase).Count() != data.Users.Count
+            || data.Users.Select(u => u.Id).Distinct(StringComparer.Ordinal).Count() != data.Users.Count)
+            throw new InvalidDataException("安全配置中的首个用户必须为唯一管理员。");
+    }
+
+    private static void ValidateHash(string? salt, string? hash, int iterations)
+    {
+        if (iterations != HashIterations || salt is null || hash is null
+            || Convert.FromBase64String(salt).Length != 16 || Convert.FromBase64String(hash).Length != 32)
+            throw new InvalidDataException("账户验证数据无效。");
+    }
+
+    /// <summary>The first account is the administrator; local access never needs a password.</summary>
     public async Task InitializeAsync(string username, string password, bool remoteEnabled, string ip)
     {
         ValidateCredentials(username, password);
@@ -77,11 +141,12 @@ public sealed class AccessSecurity : IDisposable
             var credentials = await CreateHashAsync(username, password);
             lock (_sync)
             {
-                var next = credentials with { RemotePort = _document.RemotePort, RemoteEnabled = remoteEnabled };
+                var admin = ToUser(credentials, isAdmin: true);
+                var next = _document with { Users = [admin], RemoteEnabled = remoteEnabled };
                 Save(next);
                 _document = next;
             }
-            Audit("远程访问账户已在本机创建；远程访问" + (remoteEnabled ? "已启用" : "未启用"), ip);
+            Audit("管理员账户已在本机创建；远程访问" + (remoteEnabled ? "已启用" : "未启用"), ip);
         }
         finally { _credentialGate.Release(); }
     }
@@ -93,16 +158,17 @@ public sealed class AccessSecurity : IDisposable
         try
         {
             if (LoginBlocked(ip, local)) throw new AccessLimitException();
-            if (username.Length > 128 || password.Length > 128)
+            if (username is null || password is null || username.Length > 128 || password.Length > 128)
             { RegisterFailure(ip, local); return null; }
-            AccessDocument data;
+            AccessUser? user;
             long remoteGeneration;
-            lock (_sync) { data = _document; remoteGeneration = _remoteSessionGeneration; }
-            bool match = await VerifyAsync(data, username, password);
-            if (!match) { RegisterFailure(ip, local); Audit("登录验证失败", ip); return null; }
+            lock (_sync) { user = _document.Users.FirstOrDefault(u => string.Equals(u.Username, username, StringComparison.OrdinalIgnoreCase)); remoteGeneration = _remoteSessionGeneration; }
+            bool match = await VerifyAsync(user, username, password);
+            if (!match || user is null || user.Disabled) { RegisterFailure(ip, local); Audit("登录验证失败", ip); return null; }
+            var session = CreateSession(local, ip, remoteGeneration, user);
             lock (_sync) _failures.Remove(FailureKey(ip, local));
             Audit(local ? "本机登录成功" : "远程登录成功", ip);
-            return CreateSession(local, ip, remoteGeneration);
+            return session;
         }
         finally { _credentialGate.Release(); }
     }
@@ -110,23 +176,30 @@ public sealed class AccessSecurity : IDisposable
     public async Task ChangeCredentialsAsync(string username, string password, string currentPassword, string ip)
     {
         ValidateCredentials(username, password);
-        if (currentPassword.Length > 128) throw new ArgumentException("当前密码不正确。");
+        if (currentPassword is null || currentPassword.Length > 128) throw new ArgumentException("当前密码不正确。");
         if (!await _credentialGate.WaitAsync(0)) throw new AccessLimitException();
         try
         {
             if (LoginBlocked(ip, local: true)) throw new AccessLimitException();
             AccessDocument data;
             lock (_sync) data = _document;
-            if (!await VerifyAsync(data, data.Username ?? "", currentPassword))
+            var admin = data.Users.SingleOrDefault(u => u.IsAdmin);
+            if (admin is null || !await VerifyAsync(admin, admin.Username, currentPassword))
             { RegisterFailure(ip, local: true); throw new UnauthorizedAccessException("当前密码不正确。"); }
+            lock (_sync)
+                if (_document.Users.Any(u => !u.IsAdmin && string.Equals(u.Username, username, StringComparison.OrdinalIgnoreCase)))
+                    throw new ArgumentException("该账户名已由其他用户使用。");
             var credentials = await CreateHashAsync(username, password);
             lock (_sync)
             {
                 var current = _document;
-                var next = credentials with { RemotePort = current.RemotePort, RemoteEnabled = current.RemoteEnabled, PublicOrigin = current.PublicOrigin };
+                var existingAdmin = current.Users.Single(u => u.IsAdmin);
+                var updatedAdmin = ToUser(credentials, isAdmin: true, id: existingAdmin.Id);
+                var users = current.Users.Select(u => u.Id == existingAdmin.Id ? updatedAdmin : u).ToList();
+                var next = current with { Users = users };
                 Save(next);
                 _document = next;
-                _sessions.Clear();
+                foreach (var key in _sessions.Where(s => !s.Value.Local).Select(s => s.Key).ToArray()) _sessions.Remove(key);
                 _remoteSessionGeneration++;
                 _failures.Remove(FailureKey(ip, local: true));
             }
@@ -141,7 +214,7 @@ public sealed class AccessSecurity : IDisposable
         var normalizedOrigin = publicOrigin is null ? null : NormalizePublicOrigin(publicOrigin);
         lock (_sync)
         {
-            if (_document.Username is null) throw new InvalidOperationException("请先在本机初始化账户。");
+            if (_document.Users.Count == 0) throw new InvalidOperationException("请先在本机初始化账户。");
             var next = _document with { RemoteEnabled = enabled, RemotePort = port, PublicOrigin = normalizedOrigin ?? _document.PublicOrigin };
             Save(next);
             _document = next;
@@ -160,27 +233,124 @@ public sealed class AccessSecurity : IDisposable
             var now = DateTimeOffset.UtcNow;
             RemoveExpired(now);
             if (!_sessions.TryGetValue(key, out var session) || session.Local != local || session.Ip != ip) return null;
+            if (!_document.Users.Any(u => u.Id == session.UserId && !u.Disabled)) { _sessions.Remove(key); return null; }
             session.LastSeenAt = now;
             return session;
         }
     }
-    private AccessSession CreateSession(bool local, string ip, long? remoteGeneration = null)
+    private AccessSession CreateSession(bool local, string ip, long remoteGeneration, AccessUser user)
     {
         var now = DateTimeOffset.UtcNow;
-        var session = new AccessSession(NewToken(), NewToken(), local, ip, now, now + AbsoluteLifetime);
         lock (_sync)
         {
             if (!local && (!_document.RemoteEnabled || remoteGeneration != _remoteSessionGeneration))
                 throw new InvalidOperationException("远程访问配置已更改，请刷新页面后重新登录。");
+            // Deletion can run while PBKDF2 is being computed. Never resurrect a
+            // deleted account or issue a session from credentials that changed.
+            var current = _document.Users.FirstOrDefault(u => u.Id == user.Id && !u.Disabled);
+            if (current is null || current.Username != user.Username || current.PasswordHash != user.PasswordHash
+                || current.Salt != user.Salt || current.IsAdmin != user.IsAdmin)
+                throw new InvalidOperationException("账户已更改，请刷新页面后重新登录。");
+            var session = new AccessSession(NewToken(), NewToken(), local, ip, now, now + AbsoluteLifetime, current.Id, current.Username, current.IsAdmin);
             RemoveExpired(now);
             if (_sessions.Count >= 32) _sessions.Remove(_sessions.MinBy(s => s.Value.LastSeenAt).Key);
             _sessions.Add(SessionKey(session.Cookie), session);
+            return session;
         }
-        return session;
     }
     public void Logout(AccessSession session)
     { lock (_sync) _sessions.Remove(SessionKey(session.Cookie)); Audit("会话已退出", session.Ip); }
-    public string? Username { get { lock (_sync) return _document.Username; } }
+    public string? Username { get { lock (_sync) return _document.Users.SingleOrDefault(u => u.IsAdmin)?.Username; } }
+    public bool IsAdmin(AccessSession? session)
+    {
+        lock (_sync) return ReferenceEquals(session, LocalSession) || UserForSessionLocked(session)?.IsAdmin == true;
+    }
+    private AccessUser? UserForSessionLocked(AccessSession? session)
+    {
+        if (session is null || !_sessions.TryGetValue(SessionKey(session.Cookie), out var registered) || !ReferenceEquals(registered, session)) return null;
+        var now = DateTimeOffset.UtcNow;
+        if (session.ExpiresAt <= now || session.LastSeenAt + IdleLifetime <= now) return null;
+        return _document.Users.FirstOrDefault(u => u.Id == session.UserId && !u.Disabled);
+    }
+    public IReadOnlySet<int> VisibleSimulatorIndexes(AccessSession? session)
+    {
+        lock (_sync)
+        {
+            var user = UserForSessionLocked(session);
+            if (ReferenceEquals(session, LocalSession) || user?.IsAdmin == true) return new HashSet<int>(_document.Users.SelectMany(u => u.SimulatorIndexes));
+            return user is null ? new HashSet<int>() : new HashSet<int>(user.SimulatorIndexes);
+        }
+    }
+    public IReadOnlyList<UserSummary> Users()
+    {
+        lock (_sync) return Array.AsReadOnly(_document.Users.Select(Summary).ToArray());
+    }
+    private static UserSummary Summary(AccessUser user) => new(user.Id, user.Username, user.IsAdmin, user.SimulatorIndexes.ToArray());
+    public async Task<UserSummary> CreateUserAsync(string username, string password, int[] simulatorIndexes, IReadOnlySet<int> knownIndexes, string ip)
+    {
+        var indexes = CopyUserIndexes(simulatorIndexes, knownIndexes);
+        ValidateCredentials(username, password);
+        if (!await _credentialGate.WaitAsync(0)) throw new AccessLimitException();
+        try
+        {
+            lock (_sync)
+            {
+                if (_document.Users.Count == 0) throw new InvalidOperationException("请先创建首个管理员账户。");
+                if (_document.Users.Count >= 100) throw new ArgumentException("用户数量最多 100 个。");
+                if (_document.Users.Any(u => string.Equals(u.Username, username, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("该账户名已存在。");
+            }
+            var credentials = await CreateHashAsync(username, password);
+            var user = ToUser(credentials, false) with { SimulatorIndexes = indexes };
+            lock (_sync)
+            {
+                if (_document.Users.Any(u => string.Equals(u.Username, username, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("该账户名已存在。");
+                var next = _document with { Users = _document.Users.Append(user).ToList() };
+                Save(next); _document = next;
+            }
+            Audit("管理员创建了用户 " + username, ip);
+            return Summary(user);
+        }
+        finally { _credentialGate.Release(); }
+    }
+    public async Task<UserSummary> UpdateUserAsync(string id, int[] simulatorIndexes, IReadOnlySet<int> knownIndexes, string? password, string ip)
+    {
+        if (!string.IsNullOrEmpty(password)) ValidatePassword(password);
+        if (!await _credentialGate.WaitAsync(0)) throw new AccessLimitException();
+        try
+        {
+            AccessUser user;
+            lock (_sync) user = _document.Users.FirstOrDefault(u => u.Id == id && !u.IsAdmin) ?? throw new KeyNotFoundException("用户不存在。");
+            // An instance may be temporarily absent from discovery. Preserve an
+            // existing grant, while requiring new grants to be known instances.
+            var indexes = CopyUserIndexes(simulatorIndexes, knownIndexes, user.SimulatorIndexes);
+            AccessUser? updatedCredentials = null;
+            if (!string.IsNullOrEmpty(password)) updatedCredentials = ToUser(await CreateHashAsync(user.Username, password), false, user.Id);
+            lock (_sync)
+            {
+                var current = _document.Users.FirstOrDefault(u => u.Id == id && !u.IsAdmin) ?? throw new KeyNotFoundException("用户不存在。");
+                var updated = (updatedCredentials ?? current) with { SimulatorIndexes = indexes, Disabled = current.Disabled };
+                var next = _document with { Users = _document.Users.Select(u => u.Id == id ? updated : u).ToList() };
+                Save(next); _document = next;
+                if (updatedCredentials is not null)
+                    foreach (var key in _sessions.Where(s => s.Value.UserId == id).Select(s => s.Key).ToArray()) _sessions.Remove(key);
+                user = updated;
+            }
+            Audit("管理员更新了用户权限 " + user.Username, ip);
+            return Summary(user);
+        }
+        finally { _credentialGate.Release(); }
+    }
+    public void DeleteUser(string id, string ip)
+    {
+        lock (_sync)
+        {
+            var user = _document.Users.FirstOrDefault(u => u.Id == id && !u.IsAdmin) ?? throw new KeyNotFoundException("用户不存在。");
+            var next = _document with { Users = _document.Users.Where(u => u.Id != id).ToList() };
+            Save(next); _document = next;
+            foreach (var key in _sessions.Where(s => s.Value.UserId == id).Select(s => s.Key).ToArray()) _sessions.Remove(key);
+            Audit("管理员删除了用户 " + user.Username, ip);
+        }
+    }
     private void RemoveExpired(DateTimeOffset now)
     {
         foreach (var key in _sessions.Where(s => s.Value.ExpiresAt <= now || s.Value.LastSeenAt + IdleLifetime <= now).Select(s => s.Key).ToArray()) _sessions.Remove(key);
@@ -216,35 +386,53 @@ public sealed class AccessSecurity : IDisposable
             if (!local) _globalFailures.Add(now);
         }
     }
-    private async Task<bool> VerifyAsync(AccessDocument data, string username, string password)
+    private async Task<bool> VerifyAsync(AccessUser? user, string username, string password)
     {
         if (!await _hashGate.WaitAsync(0)) throw new AccessLimitException();
         try
         {
-            var salt = data.Username is null ? _dummySalt : Convert.FromBase64String(data.Salt);
-            var expected = data.Username is null ? _dummyHash : Convert.FromBase64String(data.PasswordHash);
+            var salt = user is null ? _dummySalt : Convert.FromBase64String(user.Salt);
+            var expected = user is null ? _dummyHash : Convert.FromBase64String(user.PasswordHash);
             var actual = await Task.Run(() => Rfc2898DeriveBytes.Pbkdf2(password, salt, HashIterations, HashAlgorithmName.SHA256, 32));
-            try { return CryptographicOperations.FixedTimeEquals(actual, expected) & string.Equals(data.Username, username, StringComparison.OrdinalIgnoreCase); }
+            try { return CryptographicOperations.FixedTimeEquals(actual, expected) & (user is not null && string.Equals(user.Username, username, StringComparison.OrdinalIgnoreCase)); }
             finally { CryptographicOperations.ZeroMemory(actual); }
         }
         finally { _hashGate.Release(); }
     }
-    private async Task<AccessDocument> CreateHashAsync(string username, string password)
+    private async Task<AccessUser> CreateHashAsync(string username, string password)
     {
         await _hashGate.WaitAsync();
         try
         {
             var salt = RandomNumberGenerator.GetBytes(16);
             var hash = await Task.Run(() => Rfc2898DeriveBytes.Pbkdf2(password, salt, HashIterations, HashAlgorithmName.SHA256, 32));
-            try { return new AccessDocument { Username = username, Salt = Convert.ToBase64String(salt), PasswordHash = Convert.ToBase64String(hash), Iterations = HashIterations }; }
+            try { return new AccessUser { Username = username, Salt = Convert.ToBase64String(salt), PasswordHash = Convert.ToBase64String(hash), Iterations = HashIterations }; }
             finally { CryptographicOperations.ZeroMemory(hash); }
         }
         finally { _hashGate.Release(); }
+    }
+    private static AccessUser ToUser(AccessUser credentials, bool isAdmin, string? id = null) => new()
+    {
+        Id = id ?? NewToken()[..24], Username = credentials.Username, Salt = credentials.Salt,
+        PasswordHash = credentials.PasswordHash, Iterations = credentials.Iterations, IsAdmin = isAdmin
+    };
+    private static int[] CopyUserIndexes(int[] indexes, IReadOnlySet<int> knownIndexes, int[]? retainedIndexes = null)
+    {
+        if (indexes is null || knownIndexes is null || indexes.Length > 200)
+            throw new ArgumentException("请选择当前存在的模拟器；每位用户最多分配 200 台。");
+        var copy = indexes.ToArray();
+        if (copy.Any(i => i is < 0 or > 100000 || !knownIndexes.Contains(i) && !(retainedIndexes?.Contains(i) ?? false)))
+            throw new ArgumentException("请选择当前存在的模拟器；每位用户最多分配 200 台。");
+        return copy.Distinct().Order().ToArray();
     }
     private static void ValidateCredentials(string username, string password)
     {
         if (username is null || !Regex.IsMatch(username, @"\A[A-Za-z0-9][A-Za-z0-9._-]{2,31}\z", RegexOptions.CultureInvariant))
             throw new ArgumentException("账户名应为 3～32 位字母、数字或 . _ -，并以字母或数字开头。");
+        ValidatePassword(password);
+    }
+    private static void ValidatePassword(string password)
+    {
         if (password is null || password.Length is < 12 or > 128 || !password.Any(char.IsLetter) || !password.Any(char.IsDigit) || password.Any(char.IsControl))
             throw new ArgumentException("密码应为 12～128 个字符，至少包含字母和数字，不可包含控制字符。");
     }
@@ -265,7 +453,13 @@ public sealed class AccessSecurity : IDisposable
         .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
         .Where(a => !IPAddress.IsLoopback(a) && !a.IsIPv6LinkLocal && a.AddressFamily is System.Net.Sockets.AddressFamily.InterNetwork or System.Net.Sockets.AddressFamily.InterNetworkV6)
         .Distinct().Take(32).ToArray();
-    private void Save(AccessDocument data) => AtomicWrite(_path, JsonSerializer.SerializeToUtf8Bytes(data, Core.AppJson.Options));
+    private void Save(AccessDocument data)
+    {
+        ValidateDocument(data);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(data, Core.AppJson.Options);
+        if (bytes.Length > MaxDocumentBytes) throw new InvalidDataException("安全配置文件过大，无法保存。");
+        AtomicWrite(_path, bytes);
+    }
     private static void AtomicWrite(string path, byte[] bytes)
     {
         var temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
@@ -297,7 +491,15 @@ public sealed class AccessSecurity : IDisposable
     public void Dispose() { lock (_sync) _sessions.Clear(); _credentialGate.Dispose(); _hashGate.Dispose(); }
     private sealed record AccessDocument
     {
-        public int Version { get; init; } = 1;
+        public int Version { get; init; } = 2;
+        public List<AccessUser> Users { get; init; } = [];
+        public bool RemoteEnabled { get; init; }
+        public int RemotePort { get; init; }
+        public string PublicOrigin { get; init; } = "";
+    }
+    private sealed record LegacyAccessDocument
+    {
+        public int Version { get; init; }
         public string? Username { get; init; }
         public string Salt { get; init; } = "";
         public string PasswordHash { get; init; } = "";
@@ -306,14 +508,30 @@ public sealed class AccessSecurity : IDisposable
         public int RemotePort { get; init; }
         public string PublicOrigin { get; init; } = "";
     }
+    private sealed record AccessUser
+    {
+        public string Id { get; init; } = "";
+        public string Username { get; init; } = "";
+        public string Salt { get; init; } = "";
+        public string PasswordHash { get; init; } = "";
+        public int Iterations { get; init; } = HashIterations;
+        public bool IsAdmin { get; init; }
+        public bool Disabled { get; init; }
+        public int[] SimulatorIndexes { get; init; } = [];
+    }
 }
 
-public sealed class AccessSession(string cookie, string token, bool local, string ip, DateTimeOffset createdAt, DateTimeOffset expiresAt)
+public sealed record UserSummary(string Id, string Username, bool IsAdmin, int[] SimulatorIndexes);
+
+public sealed class AccessSession(string cookie, string token, bool local, string ip, DateTimeOffset createdAt, DateTimeOffset expiresAt, string? userId, string username, bool isAdmin)
 {
     public string Cookie { get; } = cookie;
     public string Token { get; } = token;
     public bool Local { get; } = local;
     public string Ip { get; } = ip;
+    public string? UserId { get; } = userId;
+    public string Username { get; } = username;
+    public bool IsAdmin { get; } = isAdmin;
     public DateTimeOffset LastSeenAt { get; set; } = createdAt;
     public DateTimeOffset ExpiresAt { get; } = expiresAt;
 }

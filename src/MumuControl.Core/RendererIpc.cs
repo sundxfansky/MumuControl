@@ -50,25 +50,36 @@ internal sealed class RendererIpc : IDisposable
         finally { _gate.Release(); }
     }
 
+    /// <summary>Queries the current, rotated display size without copying or encoding a frame.</summary>
+    public async Task<(int Width, int Height)> GetDisplaySizeAsync(string managerPath, VmInfo vm, CancellationToken ct)
+    {
+        if (!await _gate.WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false))
+            throw new TimeoutException("模拟器渲染接口繁忙，请稍后重试。");
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return await Task.Run(() =>
+            {
+                var library = LoadLibrary(managerPath);
+                var connection = GetConnection(library, managerPath, vm);
+                int width = 0, height = 0;
+                int rc = library.Capture(connection.Handle, 0, 0, ref width, ref height, null);
+                if (rc != 0 || width <= 0 || height <= 0 || (long)width * height > MaxPixels)
+                {
+                    library.Disconnect(connection.Handle);
+                    _connections.Remove(vm.Index);
+                    throw new InvalidOperationException($"读取模拟器显示尺寸失败（{rc}）。");
+                }
+                return (width, height);
+            }, ct).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
     private RawFrame CaptureCore(string managerPath, VmInfo vm, int maxSide)
     {
         var library = LoadLibrary(managerPath);
-        if (_connections.TryGetValue(vm.Index, out var existing) && existing.Pid != vm.Pid)
-        {
-            // The instance was restarted; its shared memory belongs to a different process now.
-            library.Disconnect(existing.Handle);
-            _connections.Remove(vm.Index);
-            existing = null;
-        }
-        if (existing is null)
-        {
-            var installRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(managerPath)!, ".."));
-            var handle = library.Connect(installRoot, vm.Index);
-            if (handle == 0) throw new InvalidOperationException("无法连接模拟器渲染接口，请确认该实例已完成启动。");
-            DiagnosticLog.Write("info", $"#{vm.Index} 已连接渲染接口（句柄 {handle}，PID {vm.Pid}）");
-            existing = new Connection(handle, vm.Pid);
-            _connections[vm.Index] = existing;
-        }
+        var existing = GetConnection(library, managerPath, vm);
         int width = 0, height = 0;
         int rc = library.Capture(existing.Handle, 0, 0, ref width, ref height, null);
         if (rc == 0 && width > 0 && height > 0 && (long)width * height <= MaxPixels)
@@ -85,6 +96,27 @@ internal sealed class RendererIpc : IDisposable
             throw new InvalidOperationException($"读取模拟器渲染画面失败（{rc}）。");
         }
         return Downscale(_buffer, width, height, maxSide);
+    }
+
+    private Connection GetConnection(Library library, string managerPath, VmInfo vm)
+    {
+        if (_connections.TryGetValue(vm.Index, out var existing) && existing.Pid != vm.Pid)
+        {
+            // The instance was restarted; its shared memory belongs to a different process now.
+            library.Disconnect(existing.Handle);
+            _connections.Remove(vm.Index);
+            existing = null;
+        }
+        if (existing is null)
+        {
+            var installRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(managerPath)!, ".."));
+            var handle = library.Connect(installRoot, vm.Index);
+            if (handle == 0) throw new InvalidOperationException("无法连接模拟器渲染接口，请确认该实例已完成启动。");
+            DiagnosticLog.Write("info", $"#{vm.Index} 已连接渲染接口（句柄 {handle}，PID {vm.Pid}）");
+            existing = new Connection(handle, vm.Pid);
+            _connections[vm.Index] = existing;
+        }
+        return existing;
     }
 
     /// <summary>Box-filters bottom-up RGBA into a top-down BGRA frame whose longer side is at most maxSide.</summary>

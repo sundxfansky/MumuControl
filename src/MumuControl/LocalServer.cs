@@ -155,6 +155,32 @@ public sealed class LocalServer : IAsyncDisposable
             { await ErrorAsync(context, 401, _access.Initialized ? "请先登录。" : "请先在本机初始化账户。"); return; }
             if (request.Method != "GET" && !AccessSecurity.TokenMatches(request.Headers["X-Mumu-Token"], session.Token))
             { await ErrorAsync(context, 403, "会话验证失败，请刷新页面后重试。"); return; }
+            bool isAdmin = _access.IsAdmin(session);
+            IReadOnlySet<int>? visibleIndexes = isAdmin ? null : _access.VisibleSimulatorIndexes(session);
+            if (path == "/api/users")
+            {
+                if (!isAdmin) { await ErrorAsync(context, 403, "只有管理员可以管理用户。"); return; }
+                if (request.Method == "GET") { await response.WriteAsJsonAsync(new { users = _access.Users() }, context.RequestAborted); return; }
+                if (request.Method == "POST")
+                {
+                    var input = await BodyAsync<UserInput>(request, context.RequestAborted);
+                    var user = await _access.CreateUserAsync(input.Username ?? "", input.Password ?? "", input.SimulatorIndexes ?? [], _engine.GetEmulatorIndexes(), ip);
+                    await response.WriteAsJsonAsync(user); return;
+                }
+            }
+            var userPath = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (userPath.Length == 3 && userPath[1] == "users")
+            {
+                if (!isAdmin) { await ErrorAsync(context, 403, "只有管理员可以管理用户。"); return; }
+                if (request.Method == "PUT")
+                {
+                    var input = await BodyAsync<UserInput>(request, context.RequestAborted);
+                    var user = await _access.UpdateUserAsync(userPath[2], input.SimulatorIndexes ?? [], _engine.GetEmulatorIndexes(), input.Password, ip);
+                    await response.WriteAsJsonAsync(user); return;
+                }
+                if (request.Method == "DELETE")
+                { _access.DeleteUser(userPath[2], ip); await response.WriteAsJsonAsync(new { ok = true }); return; }
+            }
             if (path == "/api/auth/logout" && request.Method == "POST")
             {
                 if (local) { await ErrorAsync(context, 400, "本机访问无需登录，也无法退出登录。"); return; }
@@ -172,7 +198,7 @@ public sealed class LocalServer : IAsyncDisposable
                 if (request.Method == "GET") { await response.WriteAsJsonAsync(Status(local, session)); return; }
                 if (request.Method == "PUT")
                 {
-                    var input = await BodyAsync<RemoteInput>(request, context.RequestAborted);
+                    var input = await BodyAsync<RemoteAccessInput>(request, context.RequestAborted);
                     int port = input.RemotePort ?? _access.RemotePort;
                     if (port is < 1024 or > 65535 || port == Address.Port) throw new ArgumentException("远程端口应为 1024～65535，且不能与本机端口相同。");
                     await SetRemoteAsync(input.RemoteEnabled, port, ip, input.PublicOrigin);
@@ -205,22 +231,60 @@ public sealed class LocalServer : IAsyncDisposable
             {
                 switch (path)
                 {
-                    case "/api/state": await response.WriteAsJsonAsync(_engine.GetState(local), ct); return;
+                    case "/api/state": await response.WriteAsJsonAsync(_engine.GetState(local, visibleIndexes, StagedOwner(session)), ct); return;
                     case "/api/settings": await response.WriteAsJsonAsync(_engine.Settings, ct); return;
-                    case "/api/logs": await response.WriteAsJsonAsync(_engine.GetLogs(), ct); return;
+                    case "/api/logs": await response.WriteAsJsonAsync(_engine.GetLogs(visibleIndexes), ct); return;
                     case "/api/health": await response.WriteAsJsonAsync(new { status = "ok", version = "1.1.1" }, ct); return;
                 }
             }
             if (path == "/api/apk/browse" && request.Method == "POST")
             { await response.WriteAsJsonAsync(new { path = await BrowseApkAsync() }, ct); return; }
             if (path == "/api/apk/jobs" && request.Method == "GET")
-            { await response.WriteAsJsonAsync(_engine.GetApkJobs(), ct); return; }
+            { await response.WriteAsJsonAsync(_engine.GetApkJobs(visibleIndexes, isAdmin ? null : StagedOwner(session)), ct); return; }
             if (apkUpload)
-            { await response.WriteAsJsonAsync(await UploadApkAsync(context, ip), CancellationToken.None); return; }
+            { await response.WriteAsJsonAsync(await UploadApkAsync(context, ip, session), CancellationToken.None); return; }
             if (path == "/api/apk/install" && request.Method == "POST")
-            { await response.WriteAsJsonAsync(StartApkInstall(await BodyAsync<ApkInstallInput>(request, ct), local, ip), ct); return; }
+            {
+                var input = await BodyAsync<ApkInstallInput>(request, ct);
+                foreach (int vmIndex in input.Indexes ?? []) RequireSimulatorAccess(vmIndex, isAdmin, visibleIndexes);
+                var job = StartApkInstall(input, local, ip, session);
+                await response.WriteAsJsonAsync(job, ct); return;
+            }
+            if (path == "/api/quick-start" && request.Method == "PUT")
+            {
+                var items = await BodyAsync<List<QuickStartItem>>(request, ct);
+                await _engine.SaveQuickStartAsync(StagedOwner(session), items,
+                    vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)), ct);
+                await response.WriteAsJsonAsync(new { ok = true }, ct); return;
+            }
+            if (path == "/api/quick-start/presets" && request.Method == "PUT")
+            {
+                var input = await BodyAsync<QuickStartPresetInput>(request, ct);
+                var preset = await _engine.SaveQuickStartPresetAsync(StagedOwner(session), input.Id, input.Name ?? "", input.Items ?? [],
+                    vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)), ct);
+                await response.WriteAsJsonAsync(new { preset }, ct); return;
+            }
+            if (path == "/api/quick-start/select" && request.Method == "PUT")
+            {
+                var input = await BodyAsync<QuickStartSelectInput>(request, ct);
+                await _engine.SelectQuickStartPresetAsync(StagedOwner(session), input.Id ?? "", ct);
+                await response.WriteAsJsonAsync(new { ok = true }, ct); return;
+            }
+            if (path.StartsWith("/api/quick-start/presets/", StringComparison.Ordinal) && request.Method == "DELETE")
+            {
+                var id = Uri.UnescapeDataString(path["/api/quick-start/presets/".Length..]);
+                await _engine.DeleteQuickStartPresetAsync(StagedOwner(session), id, ct);
+                await response.WriteAsJsonAsync(new { ok = true }, ct); return;
+            }
+            if (path == "/api/quick-start/run" && request.Method == "POST")
+            {
+                var input = await BodyAsync<QuickStartSelectInput>(request, ct);
+                var results = await _engine.RunQuickStartAsync(StagedOwner(session),
+                    input.Id, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)), ct);
+                await response.WriteAsJsonAsync(new { results }, ct); return;
+            }
             if (path == "/api/refresh" && request.Method == "POST")
-            { await _engine.RefreshAsync(ct); await response.WriteAsJsonAsync(_engine.GetState(local), ct); return; }
+            { await _engine.RefreshAsync(ct); await response.WriteAsJsonAsync(_engine.GetState(local, visibleIndexes, StagedOwner(session)), ct); return; }
             if (path == "/api/settings" && request.Method == "PUT")
             {
                 var settings = await BodyAsync<AppSettings>(request, ct);
@@ -228,15 +292,28 @@ public sealed class LocalServer : IAsyncDisposable
                 await response.WriteAsJsonAsync(new { restartRequired, settings = _engine.Settings }, ct); return;
             }
             if (path == "/api/tasks" && request.Method == "POST")
-            { await response.WriteAsJsonAsync(await _engine.SaveTaskAsync(await BodyAsync<ScheduledTask>(request, ct), ct: ct), ct); return; }
+            {
+                var task = await BodyAsync<ScheduledTask>(request, ct);
+                RequireSimulatorAccess(task.VmIndex, isAdmin, visibleIndexes);
+                await response.WriteAsJsonAsync(await _engine.SaveTaskAsync(task, ct: ct, authorize: vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session))), ct); return;
+            }
             var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 3 && parts[1] == "tasks")
             {
-                if (request.Method == "DELETE") { await _engine.DeleteTaskAsync(parts[2], ct); await response.WriteAsJsonAsync(new { ok = true }, ct); return; }
-                if (request.Method == "PUT") { await response.WriteAsJsonAsync(await _engine.SaveTaskAsync(await BodyAsync<ScheduledTask>(request, ct), parts[2], ct), ct); return; }
+                int? existingIndex = _engine.FindTaskVmIndex(parts[2]);
+                if (existingIndex is null) throw new KeyNotFoundException("任务不存在。");
+                RequireSimulatorAccess(existingIndex.Value, isAdmin, visibleIndexes);
+                if (request.Method == "DELETE") { await _engine.DeleteTaskAsync(parts[2], ct, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session))); await response.WriteAsJsonAsync(new { ok = true }, ct); return; }
+                if (request.Method == "PUT")
+                {
+                    var task = await BodyAsync<ScheduledTask>(request, ct);
+                    RequireSimulatorAccess(task.VmIndex, isAdmin, visibleIndexes);
+                    await response.WriteAsJsonAsync(await _engine.SaveTaskAsync(task, parts[2], ct, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session))), ct); return;
+                }
             }
             if (parts.Length == 4 && parts[1] == "emulators" && int.TryParse(parts[2], out int index) && index >= 0)
             {
+                RequireSimulatorAccess(index, isAdmin, visibleIndexes);
                 if (request.Method == "GET" && parts[3] == "thumbnail")
                 {
                     int size = int.TryParse(request.Query["size"], out var requested) ? Math.Clamp(requested, 64, 1280) : 320;
@@ -267,8 +344,27 @@ public sealed class LocalServer : IAsyncDisposable
                     response.ContentLength = bytes.Length;
                     await response.Body.WriteAsync(bytes, ct); return;
                 }
+                if (request.Method == "GET" && parts[3] == "apps")
+                {
+                    var apps = await _engine.ListAppsAsync(index, ct, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)));
+                    await response.WriteAsJsonAsync(new { apps }, ct); return;
+                }
                 if (request.Method == "POST")
                 {
+                    if (parts[3] == "app-action")
+                    {
+                        var action = await BodyAsync<EmulatorAppAction>(request, ct);
+                        await _engine.AppActionAsync(index, action, ct, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)));
+                        foreach (var key in _frames.Keys.Where(key => key.Index == index)) _frames.TryRemove(key, out _);
+                        await response.WriteAsJsonAsync(new { ok = true }, ct); return;
+                    }
+                    if (parts[3] == "input")
+                    {
+                        var gesture = await BodyAsync<RemoteInput>(request, ct);
+                        await _engine.InputAsync(index, gesture, ct, vm => RequireSimulatorAccess(vm, isAdmin, _access.VisibleSimulatorIndexes(session)));
+                        foreach (var key in _frames.Keys.Where(key => key.Index == index)) _frames.TryRemove(key, out _);
+                        await response.WriteAsJsonAsync(new { ok = true }, ct); return;
+                    }
                     var input = await BodyAsync<ControlInput>(request, ct);
                     switch (parts[3])
                     {
@@ -289,6 +385,7 @@ public sealed class LocalServer : IAsyncDisposable
             int code = ex switch
             {
                 ArgumentException or JsonException or Microsoft.AspNetCore.Http.BadHttpRequestException => 400,
+                AccessDeniedException => 403,
                 UnauthorizedAccessException => 401,
                 AccessLimitException => 429,
                 KeyNotFoundException => 404,
@@ -348,7 +445,7 @@ public sealed class LocalServer : IAsyncDisposable
     }
     private const long MaxApkBytes = 4L * 1024 * 1024 * 1024;
     private static readonly byte[] ZipSignature = [0x50, 0x4B, 0x03, 0x04];
-    private sealed record StagedApk(string Path, string FileName, long Size, DateTimeOffset ExpiresAt);
+    private sealed record StagedApk(string Path, string FileName, long Size, DateTimeOffset ExpiresAt, string OwnerId);
     private readonly ConcurrentDictionary<string, StagedApk> _staged = new();
     private string StagingDirectory => Path.Combine(_dataDirectory, "apk-staging");
     private static readonly HttpClient Downloader = CreateDownloader();
@@ -416,7 +513,7 @@ public sealed class LocalServer : IAsyncDisposable
     }
 
     /// <summary>Streams the request body straight to disk; uploads are staged until an install claims them.</summary>
-    private async Task<object> UploadApkAsync(HttpContext context, string ip)
+    private async Task<object> UploadApkAsync(HttpContext context, string ip, AccessSession session)
     {
         PruneStaged();
         if (_staged.Count >= 4) throw new InvalidOperationException("待安装的上传文件过多，请先安装或稍后重试。");
@@ -436,25 +533,28 @@ public sealed class LocalServer : IAsyncDisposable
             var size = new FileInfo(path).Length;
             if (size != request.ContentLength) throw new ArgumentException("上传未完成，请重试。");
             await EnsureApkSignatureAsync(path, context.RequestAborted);
-            _staged[id] = new StagedApk(path, fileName, size, DateTimeOffset.UtcNow.AddMinutes(30));
+            _staged[id] = new StagedApk(path, fileName, size, DateTimeOffset.UtcNow.AddMinutes(30), StagedOwner(session));
             DiagnosticLog.Write("info", $"已接收 APK 上传「{fileName}」{size / 1024} KB（来源 {ip}）");
             return new { uploadId = id, fileName, size };
         }
         catch { DeleteQuietly(path); throw; }
     }
 
-    private object StartApkInstall(ApkInstallInput input, bool local, string ip)
+    private ApkInstallJob StartApkInstall(ApkInstallInput input, bool local, string ip, AccessSession session)
     {
         var indexes = input.Indexes ?? [];
         switch (input.Source)
         {
             case "upload":
             {
-                if (string.IsNullOrEmpty(input.UploadId) || !_staged.TryRemove(input.UploadId, out var staged))
+                if (string.IsNullOrEmpty(input.UploadId) || !_staged.TryGetValue(input.UploadId, out var staged) || staged.ExpiresAt <= DateTimeOffset.UtcNow)
                     throw new ArgumentException("上传的文件已失效，请重新选择文件。");
+                if (staged.OwnerId != StagedOwner(session))
+                    throw new AccessDeniedException("该上传文件属于另一位用户。");
+                if (!_staged.TryRemove(input.UploadId, out staged)) throw new ArgumentException("上传的文件已失效，请重新选择文件。");
                 try
                 {
-                    return _engine.StartApkInstall(indexes, staged.FileName, "upload", (_, _) => Task.FromResult(staged.Path), () => File.Delete(staged.Path));
+                    return _engine.StartApkInstall(indexes, staged.FileName, "upload", (_, _) => Task.FromResult(staged.Path), () => File.Delete(staged.Path), StagedOwner(session));
                 }
                 catch { _staged[input.UploadId] = staged; throw; }
             }
@@ -466,7 +566,7 @@ public sealed class LocalServer : IAsyncDisposable
                 var path = Path.Combine(StagingDirectory, Guid.NewGuid().ToString("N") + ".apk");
                 var fileName = SafeApkName(Uri.UnescapeDataString(uri.Segments.LastOrDefault() ?? ""));
                 DiagnosticLog.Write("info", $"APK 下载请求 {uri.GetLeftPart(UriPartial.Path)}（来源 {ip}）");
-                return _engine.StartApkInstall(indexes, fileName, "url", (progress, ct) => DownloadApkAsync(uri, path, progress, ct), () => { if (File.Exists(path)) File.Delete(path); });
+                return _engine.StartApkInstall(indexes, fileName, "url", (progress, ct) => DownloadApkAsync(uri, path, progress, ct), () => { if (File.Exists(path)) File.Delete(path); }, StagedOwner(session));
             }
             case "path":
             {
@@ -475,7 +575,7 @@ public sealed class LocalServer : IAsyncDisposable
                 if (raw.Length is 0 or > 1024 || !Path.IsPathFullyQualified(raw)) throw new ArgumentException("请填写 APK 文件的完整路径。");
                 var full = Path.GetFullPath(raw);
                 if (!full.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) || !File.Exists(full)) throw new ArgumentException("找不到该 APK 文件。");
-                return _engine.StartApkInstall(indexes, Path.GetFileName(full), "path", async (_, ct) => { await EnsureApkSignatureAsync(full, ct); return full; });
+                return _engine.StartApkInstall(indexes, Path.GetFileName(full), "path", async (_, ct) => { await EnsureApkSignatureAsync(full, ct); return full; }, ownerId: StagedOwner(session));
             }
             default: throw new ArgumentException("请选择 APK 来源。");
         }
@@ -544,8 +644,11 @@ public sealed class LocalServer : IAsyncDisposable
     private sealed record LoginInput(string? Username, string? Password);
     private sealed record SetupInput(string? Username, string? Password, bool RemoteEnabled = false);
     private sealed record CredentialInput(string? Username, string? Password, string? CurrentPassword);
-    private sealed record RemoteInput(bool RemoteEnabled, int? RemotePort = null, string? PublicOrigin = null);
+    private sealed record RemoteAccessInput(bool RemoteEnabled, int? RemotePort = null, string? PublicOrigin = null);
+    private sealed record UserInput(string? Username, string? Password, int[]? SimulatorIndexes);
     private sealed record StartupInput(bool Enabled);
+    private sealed record QuickStartPresetInput(string? Id, string? Name, List<QuickStartItem>? Items);
+    private sealed record QuickStartSelectInput(string? Id);
     private object Status(bool local, AccessSession? session)
     {
         bool admin = local && session is not null;
@@ -555,7 +658,9 @@ public sealed class LocalServer : IAsyncDisposable
             authenticated = session is not null,
             isLocal = local,
             local,
-            username = session is null ? null : _access.Username,
+            username = session is null ? null : local ? _access.Username : session.Username,
+            role = _access.IsAdmin(session) ? "admin" : session is null ? null : "user",
+            isAdmin = _access.IsAdmin(session),
             token = session?.Token ?? "",
             remoteEnabled = _access.RemoteEnabled && _remoteApp is not null,
             remotePort = _access.RemotePort,
@@ -565,6 +670,11 @@ public sealed class LocalServer : IAsyncDisposable
             sessionExpiresAt = session?.ExpiresAt,
             remoteError = admin ? _remoteError : null
         };
+    }
+    private static string StagedOwner(AccessSession session) => session.Local ? "local" : session.UserId ?? "unknown";
+    private static void RequireSimulatorAccess(int index, bool isAdmin, IReadOnlySet<int>? visibleIndexes)
+    {
+        if (!isAdmin && (visibleIndexes is null || !visibleIndexes.Contains(index))) throw new AccessDeniedException("无权访问该模拟器。");
     }
     private bool ValidRemoteHost(HostString host)
     {
@@ -705,3 +815,5 @@ public sealed class LocalServer : IAsyncDisposable
         _remoteGate.Dispose();
     }
 }
+
+public sealed class AccessDeniedException(string message) : Exception(message);

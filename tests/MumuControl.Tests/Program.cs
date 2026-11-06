@@ -7,6 +7,10 @@ var cases = new List<(string Name, Func<Task> Run)>
     ("Official CLI arrays and wrapped results", Tests.ParseWrapped),
     ("CLI error envelopes and malformed output are rejected", Tests.ParseErrors),
     ("Start countdown stops exactly once", Tests.StartCountdown),
+    ("Quick start persists per-user choices and validates input", Tests.QuickStartSettings),
+    ("Named quick-start presets switch, persist, delete and hide after launch", Tests.QuickStartPresets),
+    ("Quick start isolates failures, skips active instances and applies individual timers", Tests.QuickStartBatch),
+    ("Quick start rejects concurrent launches for the same owner", Tests.QuickStartConcurrent),
     ("Countdown survives application restart", Tests.RestoreCountdown),
     ("PID change keeps countdown bound to the emulator index", Tests.PidChange),
     ("Slow launch without PID keeps countdown", Tests.SlowLaunchKeepsCountdown),
@@ -42,6 +46,120 @@ return failures == 0 ? 0 : 1;
 
 internal static class Tests
 {
+    public static async Task QuickStartPresets()
+    {
+        await using var fixture = await Fixture.Create();
+        var work = await fixture.Engine.SaveQuickStartPresetAsync("alice", null, "工作日", [new(2, 30, true)], _ => { });
+        var game = await fixture.Engine.SaveQuickStartPresetAsync("alice", null, "游戏", [new(2, null, false)], _ => { });
+        True(work.Name == "工作日" && game.Id != work.Id, "Each named profile should have its own id.");
+        bool duplicateRejected = false;
+        try { await fixture.Engine.SaveQuickStartPresetAsync("alice", null, "工作日", [new(2)], _ => { }); }
+        catch (ArgumentException) { duplicateRejected = true; }
+        True(duplicateRejected, "Profile names should be unique per owner.");
+        Equal(game.Id, fixture.Engine.GetQuickStartPresetId("alice"));
+        await fixture.Engine.SelectQuickStartPresetAsync("alice", work.Id);
+        await fixture.Restart();
+        Equal(work.Id, fixture.Engine.GetQuickStartPresetId("alice"));
+        True(fixture.Engine.GetQuickStartPresets("alice").Select(preset => preset.Name).SequenceEqual(["工作日", "游戏"]), "Profiles and order should persist.");
+        True(fixture.Engine.GetQuickStart("alice").Single().HideWindow, "Hidden-window option should persist.");
+        var results = await fixture.Engine.RunQuickStartAsync("alice", work.Id, _ => { });
+        Equal("started", results.Single().Status);
+        True(fixture.Client.Calls.TakeLast(2).SequenceEqual(new[] { (2, "start"), (2, "hide") }), "Window should be hidden only after MuMu accepts the start command.");
+        fixture.Client.ControlFailureActions.Add("hide");
+        await fixture.Engine.ControlAsync(2, "stop"); await fixture.Engine.RefreshAsync();
+        var warning = await fixture.Engine.RunQuickStartAsync("alice", work.Id, _ => { });
+        Equal("warning", warning.Single().Status);
+        Equal(fixture.Clock.GetUtcNow().AddMinutes(30), fixture.Store.Load().AutoStops.Single(timer => timer.VmIndex == 2).DueAt);
+        await fixture.Engine.DeleteQuickStartPresetAsync("alice", work.Id);
+        await fixture.Restart();
+        Equal(game.Id, fixture.Engine.GetQuickStartPresetId("alice"));
+        await fixture.Engine.DeleteQuickStartPresetAsync("alice", game.Id);
+        Equal(0, fixture.Engine.GetQuickStartPresets("alice").Length);
+        foreach (var name in new[] { "", "   ", new string('x', 65) })
+        {
+            bool rejected = false;
+            try { await fixture.Engine.SaveQuickStartPresetAsync("alice", null, name, [new(2)], _ => { }); }
+            catch (ArgumentException) { rejected = true; }
+            True(rejected, "Invalid preset names must be rejected.");
+        }
+    }
+
+    public static async Task QuickStartConcurrent()
+    {
+        await using var fixture = await Fixture.Create();
+        await fixture.Engine.SaveQuickStartAsync("local", [new(2, 30)], _ => { });
+        fixture.Client.StartBlocker = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = fixture.Engine.RunQuickStartAsync("local", _ => { });
+        try
+        {
+            bool rejected = false;
+            try { await fixture.Engine.RunQuickStartAsync("local", _ => { }); }
+            catch (InvalidOperationException) { rejected = true; }
+            True(rejected, "A second click must not launch a concurrent batch.");
+        }
+        finally { fixture.Client.StartBlocker.SetResult(); }
+        await first;
+        Equal(1, fixture.Client.Count("start"));
+        Equal("skipped", (await fixture.Engine.RunQuickStartAsync("local", _ => { })).Single().Status);
+    }
+
+    public static async Task QuickStartSettings()
+    {
+        await using var fixture = await Fixture.Create();
+        await fixture.Engine.SaveQuickStartAsync("alice", [new(2, 30)], _ => { });
+        await fixture.Engine.SaveQuickStartAsync("bob", [new(2)], _ => { });
+        await fixture.Restart();
+        Equal(30, fixture.Engine.GetQuickStart("alice").Single().DurationMinutes);
+        True(fixture.Engine.GetQuickStart("bob").Single().DurationMinutes is null, "Accounts must retain independent durations.");
+        Equal(0, fixture.Engine.GetQuickStart("alice", new HashSet<int>()).Length);
+        foreach (var items in new QuickStartItem[][] { [new(2, 0)], [new(2, 10081)], [new(2), new(2)], [new(999)], [null!] })
+        {
+            bool rejected = false;
+            try { await fixture.Engine.SaveQuickStartAsync("alice", items, _ => { }); }
+            catch (ArgumentException) { rejected = true; }
+            True(rejected, "Malformed choices must be rejected.");
+        }
+        bool denied = false;
+        try { await fixture.Engine.RunQuickStartAsync("alice", _ => throw new UnauthorizedAccessException()); }
+        catch (UnauthorizedAccessException) { denied = true; }
+        True(denied && fixture.Client.Count("start") == 0, "Revoked access must prevent all launches.");
+        await fixture.Engine.RunQuickStartAsync("alice", _ => { });
+        Equal(1, fixture.Client.Count("start"));
+        await fixture.Engine.SaveQuickStartAsync("alice", [], _ => { });
+        await fixture.Restart();
+        Equal(0, fixture.Engine.GetQuickStart("alice").Length);
+        Equal(1, fixture.Engine.GetQuickStart("bob").Length);
+        await fixture.Store.SaveAsync(new StateDocument
+        {
+            Settings = new AppSettings { ManagerPath = "fake-manager" },
+            QuickStarts = new Dictionary<string, List<QuickStartItem>> { ["migrated"] = [new(2, 45, true)] }
+        });
+        await fixture.Restart();
+        Equal("default", fixture.Engine.GetQuickStartPresetId("migrated"));
+        Equal(45, fixture.Engine.GetQuickStartPresets("migrated").Single().Items.Single().DurationMinutes);
+    }
+
+    public static async Task QuickStartBatch()
+    {
+        await using var fixture = await Fixture.Create(running: true);
+        fixture.Client.ExtraVms.AddRange(Enumerable.Range(3, 4).Select(index => new VmInfo(index, $"VM {index}", "stopped", 0, 0, "127.0.0.1", null)));
+        fixture.Client.StartFailureIndexes.Add(3);
+        await fixture.Engine.RefreshAsync();
+        await fixture.Engine.SetAutoStopAsync(2, 90);
+        var due = fixture.Store.Load().AutoStops.Single().DueAt;
+        await fixture.Engine.SaveQuickStartAsync("local", [new(2, 1), new(3, 10), new(4, 20), new(5), new(6, 40)], _ => { });
+        var results = await fixture.Engine.RunQuickStartAsync("local", _ => { });
+        True(results.Select(item => item.Status).SequenceEqual(["skipped", "failed", "started", "started", "started"]), "Batch must continue after a failed launch.");
+        var timers = fixture.Store.Load().AutoStops;
+        Equal(due, timers.Single(item => item.VmIndex == 2).DueAt);
+        Equal(fixture.Clock.GetUtcNow().AddMinutes(20), timers.Single(item => item.VmIndex == 4).DueAt);
+        Equal(fixture.Clock.GetUtcNow().AddMinutes(40), timers.Single(item => item.VmIndex == 6).DueAt);
+        True(!timers.Any(item => item.VmIndex is 3 or 5), "Failed and unlimited launches must not create timers.");
+        fixture.Clock.Advance(TimeSpan.FromMinutes(20));
+        await fixture.Engine.TickAsync();
+        True(fixture.Client.Calls.Contains((4, "stop")) && !fixture.Client.Calls.Contains((6, "stop")), "Individual timers must close only their own due instance.");
+    }
+
     public static async Task ApkInstall()
     {
         await using var fixture = await Fixture.Create(running: true);
@@ -550,6 +668,10 @@ internal sealed class FakeMuMuClient(TestClock clock, bool running) : IMuMuClien
 {
     public VmInfo Vm { get; set; } = new(2, "模拟器 test", running ? "running" : "stopped", running ? 1001 : 0, running ? 16448 : 0, "127.0.0.1", running ? clock.GetUtcNow().AddHours(-1) : null);
     public List<(int Index, string Action)> Calls { get; } = [];
+    public List<VmInfo> ExtraVms { get; } = [];
+    public HashSet<int> StartFailureIndexes { get; } = [];
+    public HashSet<string> ControlFailureActions { get; } = [];
+    public TaskCompletionSource? StartBlocker { get; set; }
     public int StopFailuresRemaining { get; set; }
     public Exception? ListFailure { get; set; }
     public int ListCalls { get; private set; }
@@ -559,24 +681,29 @@ internal sealed class FakeMuMuClient(TestClock clock, bool running) : IMuMuClien
         ct.ThrowIfCancellationRequested();
         ListCalls++;
         if (ListFailure is {} error) throw error;
-        return Task.FromResult<IReadOnlyList<VmInfo>>([Vm]);
+        return Task.FromResult<IReadOnlyList<VmInfo>>([Vm, .. ExtraVms]);
     }
-    public Task ControlAsync(string managerPath, int index, string action, CancellationToken ct = default)
+    public async Task ControlAsync(string managerPath, int index, string action, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         Calls.Add((index, action));
+        if (ControlFailureActions.Contains(action)) throw new IOException($"Simulated {action} failure");
+        if (action == "start" && StartFailureIndexes.Contains(index)) throw new IOException("Simulated start failure");
+        if (action == "start" && StartBlocker is not null) await StartBlocker.Task.WaitAsync(ct);
         if (action == "stop" && StopFailuresRemaining > 0)
         {
             StopFailuresRemaining--;
             throw new IOException("Simulated stop transport failure");
         }
-        Vm = action switch
+        var position = ExtraVms.FindIndex(vm => vm.Index == index);
+        var target = position >= 0 ? ExtraVms[position] : Vm;
+        var updated = action switch
         {
-            "start" => Vm with { Status = "running", Pid = 1001, AdbPort = 16448, StartedAt = clock.GetUtcNow() },
-            "stop" => Vm with { Status = "stopped", Pid = 0, AdbPort = 0, StartedAt = null },
-            _ => Vm
+            "start" => target with { Status = "running", Pid = 1001, AdbPort = 16448, StartedAt = clock.GetUtcNow() },
+            "stop" => target with { Status = "stopped", Pid = 0, AdbPort = 0, StartedAt = null },
+            _ => target
         };
-        return Task.CompletedTask;
+        if (position >= 0) ExtraVms[position] = updated; else Vm = updated;
     }
     public Task<byte[]> ScreenshotAsync(string managerPath, VmInfo vm, CancellationToken ct = default) => throw new NotSupportedException();
     public List<(int Index, string Path)> Installed { get; } = [];

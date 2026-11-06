@@ -34,6 +34,23 @@ else {
     $publishDirectory = [System.IO.Path]::GetFullPath((Join-Path $projectDirectory $OutputDirectory))
 }
 
+$defaultPublishDirectory = [System.IO.Path]::GetFullPath((Join-Path $projectDirectory 'dist'))
+$targetExecutable = Join-Path $publishDirectory 'MuMuControl.exe'
+if ($publishDirectory -eq $defaultPublishDirectory -and (Test-Path -LiteralPath $targetExecutable)) {
+    $locked = $false
+    try {
+        $probe = [System.IO.File]::Open($targetExecutable, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $probe.Dispose()
+    }
+    catch [System.IO.IOException] {
+        $locked = $true
+    }
+    if ($locked) {
+        $publishDirectory = Join-Path $defaultPublishDirectory 'release-next'
+        Write-Host "当前 dist\MuMuControl.exe 正在运行，新版本改发到 dist\release-next\MuMuControl.exe。"
+    }
+}
+
 Write-Host '发布 MuMu Control（内嵌本地服务、Web 界面及 .NET 运行时）…'
 & $dotnetExecutable publish $projectFile --configuration $Configuration --runtime $Runtime --self-contained true --output $publishDirectory -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=embedded
 if ($LASTEXITCODE -ne 0) {

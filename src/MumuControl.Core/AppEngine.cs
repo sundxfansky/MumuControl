@@ -58,6 +58,7 @@ public sealed class AppEngine : IAsyncDisposable
     private Task? _worker;
     private Task? _apkWorker;
     private readonly List<ApkInstallJob> _apkJobs = [];
+    private readonly HashSet<string> _quickStartOwners = new(StringComparer.Ordinal);
 
     public AppEngine(IMuMuClient client, StateStore store, TimeProvider? clock = null)
     {
@@ -66,6 +67,14 @@ public sealed class AppEngine : IAsyncDisposable
         _clock = clock ?? TimeProvider.System;
         _createdAt = _clock.GetUtcNow();
         _document = store.Load();
+        var presets = new Dictionary<string, List<QuickStartPreset>>(_document.QuickStartPresets, StringComparer.Ordinal);
+        foreach (var (owner, items) in _document.QuickStarts)
+            if (!presets.TryGetValue(owner, out var existing) || existing.All(preset => preset.Id != "default"))
+                presets[owner] = (existing ?? []).Append(new("default", "默认配置", items)).ToList();
+        var selections = new Dictionary<string, string>(_document.QuickStartSelections, StringComparer.Ordinal);
+        foreach (var owner in presets.Keys)
+            if (!selections.ContainsKey(owner)) selections[owner] = presets[owner][0].Id;
+        _document = _document with { QuickStartPresets = presets, QuickStartSelections = selections, QuickStarts = new(StringComparer.Ordinal) };
         ValidateSettings(_document.Settings);
         if (string.IsNullOrWhiteSpace(_document.Settings.ManagerPath))
             _document = _document with { Settings = _document.Settings with { ManagerPath = MuMuClient.DiscoverManager() ?? "" } };
@@ -82,7 +91,7 @@ public sealed class AppEngine : IAsyncDisposable
         _worker = Task.Run(WorkerAsync);
     }
 
-    public object GetState(bool includeLocalSettings = true)
+    public object GetState(bool includeLocalSettings = true, IReadOnlySet<int>? visibleIndexes = null, string? quickStartOwner = null)
     {
         lock (_viewLock)
         {
@@ -91,21 +100,38 @@ public sealed class AppEngine : IAsyncDisposable
             return new
             {
                 version = "1.1.1",
-                emulators = _vms.Select(vm => new
+                emulators = _vms.Where(vm => visibleIndexes is null || visibleIndexes.Contains(vm.Index)).Select(vm => new
                 {
                     vm.Index, vm.Name,
                     status = _connected ? vm.Status : "unknown", vm.Pid, vm.AdbPort, vm.StartedAt,
                     uptimeSeconds = _connected && vm.StartedAt is {} since && vm.Status is "running" or "starting" ? (double?)Math.Max(0, (now - since).TotalSeconds) : null,
                     autoStopAt = _document.AutoStops.FirstOrDefault(a => a.VmIndex == vm.Index)?.DueAt
                 }).ToArray(),
-                tasks = _document.Tasks.ToArray(),
+                tasks = _document.Tasks.Where(task => visibleIndexes is null || visibleIndexes.Contains(task.VmIndex)).ToArray(),
+                quickStart = quickStartOwner is null ? [] : GetQuickStart(quickStartOwner, visibleIndexes),
+                quickStartPresets = quickStartOwner is null ? [] : GetQuickStartPresets(quickStartOwner, visibleIndexes),
+                quickStartPresetId = quickStartOwner is null ? null : GetQuickStartPresetId(quickStartOwner),
+                quickStartRunning = quickStartOwner is not null && _quickStartOwners.Contains(quickStartOwner),
                 settings = includeLocalSettings ? _document.Settings : _document.Settings with { ManagerPath = "" },
-                connection = new { connected = _connected, managerPath = includeLocalSettings ? _document.Settings.ManagerPath : null, error = _connectionError, lastUpdatedAt = _updatedAt },
+                connection = new { connected = _connected, managerPath = includeLocalSettings ? _document.Settings.ManagerPath : null, error = visibleIndexes is null ? _connectionError : _connectionError is null ? null : "MuMu 连接异常，请联系管理员。", lastUpdatedAt = _updatedAt },
                 metrics = new { workingSetMb = Math.Round(process.WorkingSet64 / 1048576d, 1), uptimeSeconds = (now - _createdAt).TotalSeconds }
             };
         }
     }
-    public object GetLogs() { lock (_viewLock) return new { entries = _logs.Reverse().ToArray() }; }
+    public object GetLogs(IReadOnlySet<int>? visibleIndexes = null)
+    {
+        lock (_viewLock)
+        {
+            var entries = _logs.Reverse();
+            if (visibleIndexes is not null)
+                entries = entries.Where(entry => entry.VmIndex is {} index && visibleIndexes.Contains(index));
+            return new { entries = entries.ToArray() };
+        }
+    }
+    public IReadOnlySet<int> GetEmulatorIndexes()
+    {
+        lock (_viewLock) return new HashSet<int>(_vms.Select(vm => vm.Index));
+    }
 
     private async Task WorkerAsync()
     {
@@ -185,6 +211,254 @@ public sealed class AppEngine : IAsyncDisposable
             }
     }
 
+    public Task InputAsync(int index, RemoteInput input, CancellationToken ct = default, Action<int>? authorize = null)
+    {
+        input.Validate();
+        VmInfo vm;
+        string managerPath;
+        lock (_viewLock)
+        {
+            vm = _vms.FirstOrDefault(v => v.Index == index) ?? throw new ArgumentException("未找到该模拟器，请刷新列表。");
+            if (!_connected) throw new InvalidOperationException("MuMu 未连接，请先检查设置并刷新。");
+            if (vm.Status != "running") throw new InvalidOperationException("模拟器尚未启动完成，暂时无法操控。");
+            managerPath = _document.Settings.ManagerPath;
+        }
+        // Input does not hold the scheduler lock while ADB executes a gesture.
+        authorize?.Invoke(index);
+        return _client.InputAsync(managerPath, vm, input, ct);
+    }
+
+    public async Task<IReadOnlyList<EmulatorApp>> ListAppsAsync(int index, CancellationToken ct = default, Action<int>? authorize = null)
+    {
+        VmInfo vm; string managerPath;
+        lock (_viewLock)
+        {
+            vm = _vms.FirstOrDefault(v => v.Index == index) ?? throw new ArgumentException("未找到该模拟器，请刷新列表。");
+            if (!_connected) throw new InvalidOperationException("MuMu 未连接，请先检查设置并刷新。");
+            if (vm.Status != "running") throw new InvalidOperationException("请先启动模拟器。");
+            managerPath = _document.Settings.ManagerPath;
+        }
+        authorize?.Invoke(index);
+        return await _client.ListAppsAsync(managerPath, vm, ct);
+    }
+
+    public async Task AppActionAsync(int index, EmulatorAppAction action, CancellationToken ct = default, Action<int>? authorize = null)
+    {
+        action.Validate();
+        VmInfo vm; string managerPath;
+        lock (_viewLock)
+        {
+            vm = _vms.FirstOrDefault(v => v.Index == index) ?? throw new ArgumentException("未找到该模拟器，请刷新列表。");
+            if (!_connected) throw new InvalidOperationException("MuMu 未连接，请先检查设置并刷新。");
+            if (vm.Status != "running") throw new InvalidOperationException("请先启动模拟器。");
+            managerPath = _document.Settings.ManagerPath;
+        }
+        authorize?.Invoke(index);
+        var apps = await _client.ListAppsAsync(managerPath, vm, ct);
+        if (!apps.Any(app => string.Equals(app.PackageName, action.PackageName, StringComparison.Ordinal)))
+            throw new ArgumentException("只能启动或关闭列表中的用户应用，请刷新应用列表后重试。");
+        await _client.AppActionAsync(managerPath, vm, action, ct);
+    }
+
+    public QuickStartItem[] GetQuickStart(string owner, IReadOnlySet<int>? visibleIndexes = null)
+    {
+        lock (_viewLock)
+            return _document.QuickStartPresets.GetValueOrDefault(owner, [])
+                .FirstOrDefault(preset => preset.Id == _document.QuickStartSelections.GetValueOrDefault(owner))?.Items
+                ?.Where(item => visibleIndexes is null || visibleIndexes.Contains(item.VmIndex)).ToArray() ?? [];
+    }
+
+    public QuickStartPreset[] GetQuickStartPresets(string owner, IReadOnlySet<int>? visibleIndexes = null)
+    {
+        lock (_viewLock)
+            return _document.QuickStartPresets.GetValueOrDefault(owner, []).Select(preset => preset with
+            {
+                Items = preset.Items.Where(item => visibleIndexes is null || visibleIndexes.Contains(item.VmIndex)).ToArray()
+            }).ToArray();
+    }
+
+    public string? GetQuickStartPresetId(string owner)
+    {
+        lock (_viewLock)
+        {
+            var presets = _document.QuickStartPresets.GetValueOrDefault(owner, []);
+            var selected = _document.QuickStartSelections.GetValueOrDefault(owner);
+            return presets.Any(preset => preset.Id == selected) ? selected : presets.FirstOrDefault()?.Id;
+        }
+    }
+
+    public static void ValidateQuickStart(string name, IReadOnlyList<QuickStartItem> items)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 64) throw new ArgumentException("预设名称为 1～64 个字符。");
+        if (items is null || items.Count is < 1 or > 200) throw new ArgumentException("快捷启动预设需选择 1～200 个模拟器。");
+        ValidateQuickStart(items);
+    }
+
+    public async Task<QuickStartPreset> SaveQuickStartPresetAsync(string owner, string? id, string name, IReadOnlyList<QuickStartItem> items, Action<int> authorize, CancellationToken ct = default)
+    {
+        name = name.Trim();
+        ValidateQuickStart(name, items);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            foreach (var item in items)
+            {
+                authorize(item.VmIndex);
+                if (!_vms.Any(vm => vm.Index == item.VmIndex)) throw new ArgumentException("请选择存在的模拟器。");
+            }
+            var all = _document.QuickStartPresets.GetValueOrDefault(owner, []);
+            var existing = string.IsNullOrEmpty(id) ? null : all.FirstOrDefault(preset => preset.Id == id)
+                ?? throw new KeyNotFoundException("快捷启动预设不存在。");
+            if (existing is null && all.Count >= 20) throw new ArgumentException("每个账户最多保存 20 个快捷启动预设。");
+            if (all.Any(preset => preset.Id != existing?.Id && string.Equals(preset.Name, name, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException("预设名称已存在，请使用其他名称。");
+            var preset = new QuickStartPreset(existing?.Id ?? Guid.NewGuid().ToString("N"), name, items.ToArray());
+            var profiles = new Dictionary<string, List<QuickStartPreset>>(_document.QuickStartPresets, StringComparer.Ordinal)
+            { [owner] = all.Where(item => item.Id != preset.Id).Append(preset).ToList() };
+            var selections = new Dictionary<string, string>(_document.QuickStartSelections, StringComparer.Ordinal) { [owner] = preset.Id };
+            await CommitAsync(_document with { QuickStartPresets = profiles, QuickStartSelections = selections }, ct);
+            return preset;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task SelectQuickStartPresetAsync(string owner, string id, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (!_document.QuickStartPresets.GetValueOrDefault(owner, []).Any(preset => preset.Id == id)) throw new KeyNotFoundException("快捷启动预设不存在。");
+            var selections = new Dictionary<string, string>(_document.QuickStartSelections, StringComparer.Ordinal) { [owner] = id };
+            await CommitAsync(_document with { QuickStartSelections = selections }, ct);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task DeleteQuickStartPresetAsync(string owner, string id, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var all = _document.QuickStartPresets.GetValueOrDefault(owner, []);
+            if (!all.Any(preset => preset.Id == id)) throw new KeyNotFoundException("快捷启动预设不存在。");
+            var updated = all.Where(preset => preset.Id != id).ToList();
+            var profiles = new Dictionary<string, List<QuickStartPreset>>(_document.QuickStartPresets, StringComparer.Ordinal);
+            if (updated.Count == 0) profiles.Remove(owner); else profiles[owner] = updated;
+            var selections = new Dictionary<string, string>(_document.QuickStartSelections, StringComparer.Ordinal);
+            if (selections.GetValueOrDefault(owner) == id)
+            {
+                if (updated.Count == 0) selections.Remove(owner); else selections[owner] = updated[0].Id;
+            }
+            await CommitAsync(_document with { QuickStartPresets = profiles, QuickStartSelections = selections }, ct);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public static void ValidateQuickStart(IReadOnlyList<QuickStartItem> items)
+    {
+        if (items is null || items.Count > 200) throw new ArgumentException("快捷启动最多选择 200 个模拟器。");
+        var seen = new HashSet<int>();
+        foreach (var item in items)
+        {
+            if (item is null || item.VmIndex is < 0 or > 100000 || !seen.Add(item.VmIndex))
+                throw new ArgumentException("快捷启动的模拟器编号无效或重复。");
+            ScheduleRules.ValidateDuration(item.DurationMinutes);
+        }
+    }
+
+    public async Task SaveQuickStartAsync(string owner, IReadOnlyList<QuickStartItem> items, Action<int> authorize, CancellationToken ct = default)
+    {
+        ValidateQuickStart(items);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            foreach (var item in items)
+            {
+                authorize(item.VmIndex);
+                if (!_vms.Any(vm => vm.Index == item.VmIndex)) throw new ArgumentException("请选择存在的模拟器。");
+            }
+            var all = _document.QuickStartPresets.GetValueOrDefault(owner, []);
+            var profiles = new Dictionary<string, List<QuickStartPreset>>(_document.QuickStartPresets, StringComparer.Ordinal);
+            var selections = new Dictionary<string, string>(_document.QuickStartSelections, StringComparer.Ordinal);
+            if (items.Count == 0)
+            {
+                var updated = all.Where(preset => preset.Id != "default").ToList();
+                if (updated.Count == 0) profiles.Remove(owner); else profiles[owner] = updated;
+                if (selections.GetValueOrDefault(owner) == "default")
+                {
+                    if (updated.Count == 0) selections.Remove(owner); else selections[owner] = updated[0].Id;
+                }
+            }
+            else
+            {
+                profiles[owner] = all.Where(preset => preset.Id != "default").Append(new("default", "默认配置", items.ToArray())).ToList();
+                selections[owner] = "default";
+            }
+            await CommitAsync(_document with { QuickStartPresets = profiles, QuickStartSelections = selections }, ct);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<QuickStartResult>> RunQuickStartAsync(string owner, Action<int> authorize, CancellationToken ct = default)
+        => await RunQuickStartAsync(owner, GetQuickStartPresetId(owner), authorize, ct);
+
+    public async Task<IReadOnlyList<QuickStartResult>> RunQuickStartAsync(string owner, string? presetId, Action<int> authorize, CancellationToken ct = default)
+    {
+        QuickStartItem[] items;
+        lock (_viewLock)
+        {
+            var id = presetId ?? _document.QuickStartSelections.GetValueOrDefault(owner);
+            items = _document.QuickStartPresets.GetValueOrDefault(owner, []).FirstOrDefault(preset => preset.Id == id)?.Items.ToArray() ?? [];
+            if (items.Length == 0) throw new ArgumentException("请先配置快捷启动预设。");
+            if (!_quickStartOwners.Add(owner)) throw new InvalidOperationException("快捷启动正在执行，请勿重复启动。");
+        }
+        try
+        {
+            // Reject a stale permission grant before launching any instance.
+            foreach (var item in items) authorize(item.VmIndex);
+            await RefreshAsync(ct);
+            var results = new List<QuickStartResult>();
+            foreach (var item in items)
+            {
+                // Release between instances so countdowns and other users can keep working.
+                await _gate.WaitAsync(ct);
+                try
+                {
+                    authorize(item.VmIndex);
+                    try
+                    {
+                        if (!_connected) throw new InvalidOperationException("MuMu 未连接，请检查设置后重试。");
+                        var vm = _vms.FirstOrDefault(vm => vm.Index == item.VmIndex);
+                        if (vm?.Status is "running" or "starting")
+                            results.Add(new(item.VmIndex, "skipped", "已运行或正在启动，保留原有倒计时。"));
+                        else
+                        {
+                            await ControlLockedAsync(item.VmIndex, "start", item.DurationMinutes, ct);
+                            var message = item.DurationMinutes is {} minutes ? $"已发送启动指令，{minutes} 分钟后自动关闭。" : "已发送启动指令，不自动关闭。";
+                            var resultStatus = "started";
+                            if (item.HideWindow)
+                            {
+                                try { await ControlLockedAsync(item.VmIndex, "hide", null, ct); message += "已隐藏窗口。"; }
+                                catch (OperationCanceledException) { throw; }
+                                catch (Exception ex) { resultStatus = "warning"; message += "启动成功，但隐藏窗口失败：" + ex.Message; }
+                            }
+                            results.Add(new(item.VmIndex, resultStatus, message));
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        results.Add(new(item.VmIndex, "failed", ex.Message));
+                        Log("error", $"#{item.VmIndex} 快捷启动失败：{ex.Message}", item.VmIndex);
+                    }
+                }
+                finally { _gate.Release(); }
+            }
+            return results;
+        }
+        finally { lock (_viewLock) _quickStartOwners.Remove(owner); }
+    }
+
     public async Task ControlAsync(int index, string action, int? durationMinutes = null, CancellationToken ct = default)
     {
         ScheduleRules.ValidateDuration(durationMinutes);
@@ -228,7 +502,7 @@ public sealed class AppEngine : IAsyncDisposable
             }
             _nextPoll = DateTimeOffset.MinValue;
         }
-        Log("info", $"#{index} {vm.Name}：{ActionName(action)}" + (durationMinutes is {} m ? $"，{m} 分钟后自动停止" : ""));
+        Log("info", $"#{index} {vm.Name}：{ActionName(action)}" + (durationMinutes is {} m ? $"，{m} 分钟后自动停止" : ""), index);
     }
     private static string ActionName(string action) => action switch { "start" => "启动", "stop" => "停止", "show" => "显示窗口", "hide" => "隐藏窗口", "home" => "返回桌面", "back" => "返回", _ => action };
 
@@ -245,12 +519,12 @@ public sealed class AppEngine : IAsyncDisposable
             if (minutes is {} m) timers.Add(new(index, now.AddMinutes(m), vm.Pid, now));
             await CommitAsync(_document with { AutoStops = timers }, ct);
             _unverifiedTimerRetryAt.Remove(index);
-            Log("info", $"#{index} " + (minutes is {} duration ? $"将在 {duration} 分钟后停止。" : "已取消倒计时。"));
+            Log("info", $"#{index} " + (minutes is {} duration ? $"将在 {duration} 分钟后停止。" : "已取消倒计时。"), index);
         }
         finally { _gate.Release(); }
     }
 
-    public async Task<ScheduledTask> SaveTaskAsync(ScheduledTask input, string? id = null, CancellationToken ct = default)
+    public async Task<ScheduledTask> SaveTaskAsync(ScheduledTask input, string? id = null, CancellationToken ct = default, Action<int>? authorize = null)
     {
         await _gate.WaitAsync(ct);
         try
@@ -258,22 +532,29 @@ public sealed class AppEngine : IAsyncDisposable
             if (_document.Tasks.Count >= 500 && id is null) throw new ArgumentException("计划任务最多 500 条。");
             if (!_vms.Any(v => v.Index == input.VmIndex)) throw new ArgumentException("请选择存在的模拟器。");
             var existing = id is null ? null : _document.Tasks.FirstOrDefault(t => t.Id == id) ?? throw new KeyNotFoundException("任务不存在。");
+            if (existing is not null) authorize?.Invoke(existing.VmIndex);
+            authorize?.Invoke(input.VmIndex);
             var task = ScheduleRules.Validate(input, _clock.GetUtcNow()) with { Id = existing?.Id ?? Guid.NewGuid().ToString("N"), LastRunAt = existing?.LastRunAt, LastResult = existing?.LastResult };
             var tasks = _document.Tasks.Where(t => t.Id != task.Id).Append(task).ToList();
             await CommitAsync(_document with { Tasks = tasks }, ct);
-            Log("info", $"已保存 #{task.VmIndex} {ActionName(task.Action)}计划。");
+            Log("info", $"已保存 #{task.VmIndex} {ActionName(task.Action)}计划。", task.VmIndex);
             return task;
         }
         finally { _gate.Release(); }
     }
-    public async Task DeleteTaskAsync(string id, CancellationToken ct = default)
+    public int? FindTaskVmIndex(string id)
+    {
+        lock (_viewLock) return _document.Tasks.FirstOrDefault(t => t.Id == id)?.VmIndex;
+    }
+    public async Task DeleteTaskAsync(string id, CancellationToken ct = default, Action<int>? authorize = null)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            if (!_document.Tasks.Any(t => t.Id == id)) throw new KeyNotFoundException("任务不存在。");
+            var task = _document.Tasks.FirstOrDefault(t => t.Id == id) ?? throw new KeyNotFoundException("任务不存在。");
+            authorize?.Invoke(task.VmIndex);
             await CommitAsync(_document with { Tasks = _document.Tasks.Where(t => t.Id != id).ToList() }, ct);
-            Log("info", "已删除计划任务。");
+            Log("info", "已删除计划任务。", task.VmIndex);
         }
         finally { _gate.Release(); }
     }
@@ -298,7 +579,7 @@ public sealed class AppEngine : IAsyncDisposable
                 if (vm is null || vm.Status == "stopped")
                 {
                     await CommitAsync(_document with { AutoStops = _document.AutoStops.Where(a => a.VmIndex != timer.VmIndex).ToList() }, ct);
-                    Log("info", vm is null ? $"#{timer.VmIndex} 模拟器已不存在，倒计时结束。" : $"#{timer.VmIndex} {vm.Name} 已处于停止状态，倒计时结束。");
+                    Log("info", vm is null ? $"#{timer.VmIndex} 模拟器已不存在，倒计时结束。" : $"#{timer.VmIndex} {vm.Name} 已处于停止状态，倒计时结束。", timer.VmIndex);
                     continue;
                 }
                 if (vm.Status == "stopping")
@@ -308,7 +589,7 @@ public sealed class AppEngine : IAsyncDisposable
                     continue;
                 }
                 _unverifiedTimerRetryAt.Remove(timer.VmIndex);
-                Log("info", $"#{timer.VmIndex} {vm.Name} 倒计时到期，执行自动停止。");
+                Log("info", $"#{timer.VmIndex} {vm.Name} 倒计时到期，执行自动停止。", timer.VmIndex);
                 // Any non-stopped state (running, starting, unknown) is stopped by index.
                 try { await ControlLockedAsync(timer.VmIndex, "stop", null, ct); }
                 catch (OperationCanceledException) { throw; }
@@ -317,7 +598,7 @@ public sealed class AppEngine : IAsyncDisposable
                     int attempts = timer.Attempts + 1;
                     var retry = timer with { Attempts = attempts, RetryAt = now.AddSeconds(Math.Min(300, 15 * attempts)) };
                     await CommitAsync(_document with { AutoStops = _document.AutoStops.Select(a => a.VmIndex == timer.VmIndex ? retry : a).ToList() }, ct);
-                    Log("error", $"#{timer.VmIndex} 自动停止失败，稍后重试：{ex.Message}");
+                    Log("error", $"#{timer.VmIndex} 自动停止失败，稍后重试：{ex.Message}", timer.VmIndex);
                     DiagnosticLog.Write("error", $"#{timer.VmIndex} 自动停止异常（第 {attempts} 次）", ex);
                 }
             }
@@ -333,7 +614,7 @@ public sealed class AppEngine : IAsyncDisposable
                     LastResult = missed ? "已跳过：错过执行时间超过 5 分钟" : "执行中（若程序意外退出，请检查实例并手动重试）"
                 };
                 await ReplaceTaskAsync(claimed, ct); // 先持久化认领，防止重启后重复执行启动操作。
-                if (missed) { Log("warning", $"#{task.VmIndex} 计划已跳过：错过执行时间超过 5 分钟。"); continue; }
+                if (missed) { Log("warning", $"#{task.VmIndex} 计划已跳过：错过执行时间超过 5 分钟。", task.VmIndex); continue; }
                 try
                 {
                     await ControlLockedAsync(task.VmIndex, task.Action, task.DurationMinutes, ct);
@@ -343,7 +624,7 @@ public sealed class AppEngine : IAsyncDisposable
                 catch (Exception ex)
                 {
                     await ReplaceTaskAsync(claimed with { LastResult = "执行失败：" + ex.Message }, ct);
-                    Log("error", $"#{task.VmIndex} 计划失败：{ex.Message}");
+                    Log("error", $"#{task.VmIndex} 计划失败：{ex.Message}", task.VmIndex);
                     DiagnosticLog.Write("error", $"#{task.VmIndex} 计划任务 {task.Id} 异常", ex);
                 }
             }
@@ -416,7 +697,19 @@ public sealed class AppEngine : IAsyncDisposable
         return _client.ThumbnailAsync(path, vm, maxSide, ct);
     }
 
-    public object GetApkJobs() { lock (_viewLock) return new { active = _apkWorker is { IsCompleted: false }, jobs = _apkJobs.AsEnumerable().Reverse().ToArray() }; }
+    public object GetApkJobs(IReadOnlySet<int>? visibleIndexes = null, string? ownerId = null)
+    {
+        lock (_viewLock)
+        {
+            var jobs = _apkJobs.AsEnumerable().Reverse();
+            if (ownerId is not null) jobs = jobs.Where(job => job.OwnerId == ownerId);
+            if (visibleIndexes is not null)
+                jobs = jobs.Select(job => job with { Items = job.Items.Where(item => visibleIndexes.Contains(item.Index)).ToArray() })
+                    .Where(job => job.Items.Count > 0);
+            var result = jobs.ToArray();
+            return new { active = result.Any(job => job.Phase != "done"), jobs = result };
+        }
+    }
     public ApkInstallJob GetApkJob(string id)
     {
         lock (_viewLock) return _apkJobs.FirstOrDefault(j => j.Id == id) ?? throw new KeyNotFoundException("安装任务不存在。");
@@ -426,7 +719,7 @@ public sealed class AppEngine : IAsyncDisposable
     /// Installs one APK on several running instances in the background. Only one batch runs at a time;
     /// installs never hold the scheduler gate, so timers and tasks keep running during long installs.
     /// </summary>
-    public ApkInstallJob StartApkInstall(IReadOnlyList<int> indexes, string fileName, string source, ApkPreparer prepare, Action? cleanup = null)
+    public ApkInstallJob StartApkInstall(IReadOnlyList<int> indexes, string fileName, string source, ApkPreparer prepare, Action? cleanup = null, string? ownerId = null)
     {
         var distinct = indexes.Distinct().ToArray();
         if (distinct.Length == 0) throw new ArgumentException("请至少选择一个模拟器。");
@@ -446,7 +739,7 @@ public sealed class AppEngine : IAsyncDisposable
             }
             job = new ApkInstallJob
             {
-                Id = Guid.NewGuid().ToString("N"), FileName = fileName, Source = source,
+                Id = Guid.NewGuid().ToString("N"), FileName = fileName, Source = source, OwnerId = ownerId,
                 StartedAt = _clock.GetUtcNow(), Items = items
             };
             _apkJobs.Add(job);
@@ -529,11 +822,11 @@ public sealed class AppEngine : IAsyncDisposable
             _unverifiedTimerRetryAt.Remove(index);
     }
     public void LogWarning(string message) => Log("warning", message);
-    private void Log(string level, string message)
+    private void Log(string level, string message, int? vmIndex = null)
     {
         // Every activity entry is mirrored to diagnostics.log so both files share one timeline.
         DiagnosticLog.Write(level, "[活动] " + message);
-        var entry = new LogEntry(_clock.GetUtcNow(), level, message);
+        var entry = new LogEntry(_clock.GetUtcNow(), level, message, vmIndex);
         lock (_viewLock)
         {
             _logs.Enqueue(entry);

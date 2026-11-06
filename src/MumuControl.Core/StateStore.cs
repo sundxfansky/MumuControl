@@ -42,7 +42,7 @@ public sealed class StateStore(string directory)
         if (new FileInfo(path).Length > 2 * 1024 * 1024) throw new InvalidDataException("配置文件过大。");
         var state = JsonSerializer.Deserialize<StateDocument>(File.ReadAllText(path), AppJson.Options)
             ?? throw new InvalidDataException("配置为空。");
-        if (state.Version != 1 || state.Settings is null || state.Tasks is null || state.AutoStops is null)
+        if (state.Version != 1 || state.Settings is null || state.Tasks is null || state.AutoStops is null || state.QuickStarts is null || state.QuickStartPresets is null || state.QuickStartSelections is null)
             throw new InvalidDataException("不支持的配置格式。");
         if (state.Tasks.Count > 500 || state.Tasks.Any(t => t is null || string.IsNullOrWhiteSpace(t.Id) || t.Id.Length > 64
             || t.VmIndex is < 0 or > 100000 || t.Action is not ("start" or "stop") || t.Trigger is not ("once" or "daily")
@@ -53,7 +53,31 @@ public sealed class StateStore(string directory)
             || state.AutoStops.Any(a => a is null || a.VmIndex is < 0 or > 100000 || a.Pid < 0 || a.Attempts < 0)
             || state.AutoStops.Select(a => a.VmIndex).Distinct().Count() != state.AutoStops.Count)
             throw new InvalidDataException("配置中的任务格式无效。");
-        try { AppEngine.ValidateSettings(state.Settings); }
+        try
+        {
+            AppEngine.ValidateSettings(state.Settings);
+            foreach (var profile in state.QuickStarts)
+            {
+                if (string.IsNullOrWhiteSpace(profile.Key) || profile.Key.Length > 128) throw new ArgumentException("快捷启动账户无效。");
+                AppEngine.ValidateQuickStart(profile.Value);
+            }
+            foreach (var (owner, presets) in state.QuickStartPresets)
+            {
+                if (string.IsNullOrWhiteSpace(owner) || owner.Length > 128 || presets is null || presets.Count > 20
+                    || presets.Any(preset => preset is null)
+                    || presets.Select(preset => preset.Id).Distinct(StringComparer.Ordinal).Count() != presets.Count)
+                    throw new ArgumentException("快捷启动预设无效。");
+                foreach (var preset in presets)
+                {
+                    if (preset is null || string.IsNullOrWhiteSpace(preset.Id) || preset.Id.Length > 64)
+                        throw new ArgumentException("快捷启动预设编号无效。");
+                    AppEngine.ValidateQuickStart(preset.Name, preset.Items);
+                }
+            }
+            foreach (var (owner, selected) in state.QuickStartSelections)
+                if (string.IsNullOrWhiteSpace(owner) || owner.Length > 128 || !state.QuickStartPresets.GetValueOrDefault(owner, []).Any(preset => preset.Id == selected))
+                    throw new ArgumentException("当前快捷启动预设无效。");
+        }
         catch (ArgumentException ex) { throw new InvalidDataException("配置中的偏好设置无效。", ex); }
         return state;
     }

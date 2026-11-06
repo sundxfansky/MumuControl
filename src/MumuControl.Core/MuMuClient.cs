@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -14,6 +15,7 @@ public sealed class MuMuClient : IMuMuClient
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private readonly SemaphoreSlim _managerGate = new(2, 2);
     private readonly SemaphoreSlim _screenshotGate = new(1, 1);
+    private readonly SemaphoreSlim _inputGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private readonly RendererIpc _renderer = new();
     private string? _connectedAdb;
@@ -191,6 +193,184 @@ public sealed class MuMuClient : IMuMuClient
         ThrowIfDisposed();
         if (vm.Status != "running") throw new InvalidOperationException("模拟器尚未启动完成，暂时无法读取画面。");
         return _renderer.CaptureAsync(ValidateManagerPath(managerPath), vm, Math.Clamp(maxSide, 64, 4096), ct);
+    }
+
+    public async Task InputAsync(string managerPath, VmInfo vm, RemoteInput input, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(input);
+        input.Validate();
+        if (vm.Status != "running") throw new InvalidOperationException("模拟器尚未启动完成，暂时无法操控。");
+        if (vm.AdbPort is < 1 or > 65535) throw new InvalidOperationException("模拟器尚未提供有效的 ADB 端口。");
+        var manager = ValidateManagerPath(managerPath);
+        var adb = DiscoverAdb(manager);
+        var endpoint = $"127.0.0.1:{vm.AdbPort.ToString(CultureInfo.InvariantCulture)}";
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        // Reject overlapping requests rather than replaying a queue of stale screen gestures.
+        if (!await _inputGate.WaitAsync(0, linked.Token).ConfigureAwait(false))
+            throw new InvalidOperationException("上一次操控尚未完成，请稍后重试。");
+        try
+        {
+            linked.CancelAfter(TimeSpan.FromSeconds(15));
+            int width = 0, height = 0;
+            if (input.Type != "key")
+            {
+                try
+                {
+                    (width, height) = await _renderer.GetDisplaySizeAsync(manager, vm, linked.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && !linked.IsCancellationRequested)
+                {
+                    // wm size describes the natural orientation, so it is unsuitable for a rotated
+                    // display. A PNG's IHDR instead matches the screenshot shown in the browser.
+                    // No screenshot lock is held here; ScreenshotAsync owns its independent gate.
+                    var png = await ScreenshotAsync(manager, vm, linked.Token).ConfigureAwait(false);
+                    (width, height) = ReadPngDisplaySize(png);
+                }
+            }
+            var command = BuildInputArguments(input, width, height);
+            // Always connect idempotently: an emulator may have restarted since its last input.
+            var connect = await RunAsync(adb, ["connect", endpoint], TimeSpan.FromSeconds(5), 64 * 1024, linked.Token).ConfigureAwait(false);
+            EnsureExitSuccess(connect, "连接模拟器");
+            var connectOutput = Utf8.GetString(connect.Stdout);
+            if (!connectOutput.Contains("connected to", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"ADB 连接失败：{LimitMessage(connectOutput + " " + connect.Stderr)}");
+
+            // Every Android-shell argument is a fixed token or a validated integer. No user text
+            // or arbitrary shell commands are accepted, even though adb shell parses its arguments.
+            var args = new[] { "-s", endpoint }.Concat(command).ToArray();
+            var result = await RunAsync(adb, args, TimeSpan.FromSeconds(6), 64 * 1024, linked.Token).ConfigureAwait(false);
+            EnsureExitSuccess(result, "操控模拟器");
+            ValidateInputOutput(Utf8.GetString(result.Stdout), result.Stderr);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+        {
+            throw new TimeoutException("模拟器操控超时，请刷新画面后重试。", ex);
+        }
+        finally { _inputGate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<EmulatorApp>> ListAppsAsync(string managerPath, VmInfo vm, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        if (vm.Status != "running" || vm.AdbPort is < 1 or > 65535) throw new InvalidOperationException("请先启动模拟器。");
+        var adb = DiscoverAdb(ValidateManagerPath(managerPath));
+        var endpoint = $"127.0.0.1:{vm.AdbPort.ToString(CultureInfo.InvariantCulture)}";
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        linked.CancelAfter(TimeSpan.FromSeconds(20));
+        await ConnectAdbAsync(adb, endpoint, linked.Token).ConfigureAwait(false);
+        var installed = await RunAsync(adb, ["-s", endpoint, "shell", "cmd", "package", "query-activities", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"], TimeSpan.FromSeconds(12), 2 * 1024 * 1024, linked.Token).ConfigureAwait(false);
+        EnsureExitSuccess(installed, "读取已安装应用");
+        var apps = new Dictionary<string, EmulatorApp>(StringComparer.Ordinal);
+        foreach (var line in Utf8.GetString(installed.Stdout).Split('\n'))
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(line.Trim(), @"(?:ComponentInfo\{)?([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/([A-Za-z0-9_.$]+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            if (!match.Success || match.Groups[1].Value.StartsWith("com.android.", StringComparison.Ordinal) || match.Groups[1].Value.StartsWith("android.", StringComparison.Ordinal)) continue;
+            var packageName = match.Groups[1].Value;
+            apps.TryAdd(packageName, new(packageName, packageName, false));
+        }
+        var activity = await RunAsync(adb, ["-s", endpoint, "shell", "dumpsys", "activity", "activities"], TimeSpan.FromSeconds(10), 2 * 1024 * 1024, linked.Token).ConfigureAwait(false);
+        EnsureExitSuccess(activity, "读取前台应用");
+        var output = Utf8.GetString(activity.Stdout);
+        var processes = await RunAsync(adb, ["-s", endpoint, "shell", "dumpsys", "activity", "processes"], TimeSpan.FromSeconds(10), 2 * 1024 * 1024, linked.Token).ConfigureAwait(false);
+        EnsureExitSuccess(processes, "读取运行中应用");
+        var running = System.Text.RegularExpressions.Regex.Matches(Utf8.GetString(processes.Stdout), @"ProcessRecord\{[^}]*?\d+:([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/u\d+", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            .Select(match => match.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
+        if (running.Count == 0)
+        {
+            var fallback = System.Text.RegularExpressions.Regex.Match(output, @"mResumedActivity[^\r\n]*?([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)/", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            if (fallback.Success) running.Add(fallback.Groups[1].Value);
+        }
+        return apps.Values.Select(app => app with { Running = running.Contains(app.PackageName) }).OrderBy(app => app.Label, StringComparer.CurrentCultureIgnoreCase).ToArray();
+    }
+
+    public async Task AppActionAsync(string managerPath, VmInfo vm, EmulatorAppAction action, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(action);
+        action.Validate();
+        if (vm.Status != "running" || vm.AdbPort is < 1 or > 65535) throw new InvalidOperationException("请先启动模拟器。");
+        var adb = DiscoverAdb(ValidateManagerPath(managerPath));
+        var endpoint = $"127.0.0.1:{vm.AdbPort.ToString(CultureInfo.InvariantCulture)}";
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        linked.CancelAfter(TimeSpan.FromSeconds(15));
+        await ConnectAdbAsync(adb, endpoint, linked.Token).ConfigureAwait(false);
+        var args = action.Action == "stop"
+            ? new[] { "-s", endpoint, "shell", "am", "force-stop", action.PackageName }
+            : new[] { "-s", endpoint, "shell", "monkey", "-p", action.PackageName, "1" };
+        var result = await RunAsync(adb, args, TimeSpan.FromSeconds(10), 128 * 1024, linked.Token).ConfigureAwait(false);
+        EnsureExitSuccess(result, action.Action == "stop" ? "关闭应用" : "启动应用");
+        ValidateInputOutput(Utf8.GetString(result.Stdout), result.Stderr);
+    }
+
+    private static async Task ConnectAdbAsync(string adb, string endpoint, CancellationToken ct)
+    {
+        var connect = await RunAsync(adb, ["connect", endpoint], TimeSpan.FromSeconds(5), 64 * 1024, ct).ConfigureAwait(false);
+        EnsureExitSuccess(connect, "连接模拟器");
+        var output = Utf8.GetString(connect.Stdout);
+        if (!output.Contains("connected to", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"ADB 连接失败：{LimitMessage(output + " " + connect.Stderr)}");
+    }
+
+    internal static string[] BuildInputArguments(RemoteInput input, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        input.Validate();
+        if (input.Type == "key")
+        {
+            var keyCode = input.Key switch
+            {
+                "back" => "4",
+                "home" => "3",
+                "recent" => "187",
+                _ => throw new ArgumentException("不支持的导航按键。")
+            };
+            return ["shell", "input", "keyevent", keyCode];
+        }
+
+        ValidateDisplaySize(width, height);
+        int frameWidth = input.FrameWidth!.Value, frameHeight = input.FrameHeight!.Value;
+        // Downscale floors both dimensions. Allow their one-pixel rounding error, but reject a
+        // stale frame after a rotation or a significant aspect-ratio change before sending input.
+        bool orientationChanged = frameWidth != frameHeight && width != height &&
+            (frameWidth > frameHeight) != (width > height);
+        if (orientationChanged || Math.Abs((long)frameWidth * height - (long)frameHeight * width) > (long)width + height)
+            throw new InvalidOperationException("模拟器画面方向或尺寸已变化，请刷新画面后再操作。");
+
+        static string Pixel(double value, int size) =>
+            ((int)Math.Round(value * (size - 1), MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture);
+        var x = Pixel(input.X!.Value, width);
+        var y = Pixel(input.Y!.Value, height);
+        if (input.Type == "tap") return ["shell", "input", "tap", x, y];
+        return ["shell", "input", "swipe", x, y,
+            Pixel(input.EndX!.Value, width), Pixel(input.EndY!.Value, height),
+            input.DurationMs!.Value.ToString(CultureInfo.InvariantCulture)];
+    }
+
+    internal static (int Width, int Height) ReadPngDisplaySize(byte[] png)
+    {
+        if (png.Length < 24 || !png.AsSpan(0, 8).SequenceEqual(PngSignature) ||
+            !png.AsSpan(12, 4).SequenceEqual("IHDR"u8))
+            throw new InvalidDataException("无法读取模拟器画面的尺寸。");
+        int width = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4));
+        int height = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4));
+        ValidateDisplaySize(width, height);
+        return (width, height);
+    }
+
+    private static void ValidateDisplaySize(int width, int height)
+    {
+        if (width is < 1 or > 16384 || height is < 1 or > 16384 || (long)width * height > 64 * 1024 * 1024)
+            throw new InvalidDataException("模拟器返回了无效的显示尺寸。");
+    }
+
+    internal static void ValidateInputOutput(string stdout, string stderr)
+    {
+        // Some Android builds print input errors while still returning exit code zero.
+        var output = (stdout + "\n" + stderr).Trim();
+        if (new[] { "error", "exception", "failed", "failure", "permission denied", "not found", "unknown command", "usage:" }
+            .Any(word => output.Contains(word, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"模拟器未接受操控指令：{LimitMessage(output)}");
     }
 
     public async Task InstallApkAsync(string managerPath, VmInfo vm, string apkPath, CancellationToken ct = default)
