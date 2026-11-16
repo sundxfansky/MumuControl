@@ -7,6 +7,9 @@ var cases = new List<(string Name, Func<Task> Run)>
     ("Official CLI arrays and wrapped results", Tests.ParseWrapped),
     ("CLI error envelopes and malformed output are rejected", Tests.ParseErrors),
     ("Start countdown stops exactly once", Tests.StartCountdown),
+    ("Interval restart repeats, persists and can be removed", Tests.IntervalRestart),
+    ("Successful starts are counted once and persist", Tests.StartFrequency),
+    ("Immediate restart requires running state and stops before launch", Tests.ImmediateRestart),
     ("Quick start persists per-user choices and validates input", Tests.QuickStartSettings),
     ("Named quick-start presets switch, persist, delete and hide after launch", Tests.QuickStartPresets),
     ("Quick start isolates failures, skips active instances and applies individual timers", Tests.QuickStartBatch),
@@ -46,6 +49,53 @@ return failures == 0 ? 0 : 1;
 
 internal static class Tests
 {
+    public static async Task IntervalRestart()
+    {
+        await using var f = await Fixture.Create(true);
+        var task = await f.Engine.SaveTaskAsync(new ScheduledTask { VmIndex = 2, Action = "restart", Trigger = "interval", RepeatMinutes = 60, At = f.Clock.GetUtcNow().AddMinutes(60).ToString("O") });
+        await f.Restart();
+        f.Clock.Advance(TimeSpan.FromMinutes(60));
+        await f.Engine.TickAsync();
+        True(f.Client.Calls.Select(c => c.Action).SequenceEqual(["stop", "start"]), "Restart must stop before launching.");
+        await f.Engine.TickAsync();
+        Equal(1, f.Client.Count("start"));
+        await f.Restart();
+        f.Clock.Advance(TimeSpan.FromMinutes(60));
+        await f.Engine.TickAsync();
+        Equal(2, f.Client.Count("start"));
+        await f.Engine.DeleteTaskAsync(task.Id);
+        f.Clock.Advance(TimeSpan.FromMinutes(60));
+        await f.Engine.TickAsync();
+        Equal(2, f.Client.Count("start"));
+    }
+    public static async Task ImmediateRestart()
+    {
+        await using var f = await Fixture.Create(true);
+        await f.Engine.ControlAsync(2, "restart");
+        True(f.Client.Calls.Select(c => c.Action).SequenceEqual(["stop", "start"]), "Immediate restart must stop before launch.");
+        f.Client.Vm = f.Client.Vm with { Status = "stopped" };
+        bool rejected = false;
+        try { await f.Engine.ControlAsync(2, "restart"); } catch (InvalidOperationException) { rejected = true; }
+        True(rejected && f.Client.Calls.Count == 2, "Stopped instances must reject immediate restart without commands.");
+        f.Client.Vm = f.Client.Vm with { Status = "running" };
+        f.Client.ControlFailureActions.Add("stop");
+        try { await f.Engine.ControlAsync(2, "restart"); } catch (IOException) { }
+        Equal(1, f.Client.Count("start"));
+    }
+    public static async Task StartFrequency()
+    {
+        await using var f = await Fixture.Create();
+        await f.Engine.ControlAsync(2, "start");
+        await f.Engine.ControlAsync(2, "start", 30);
+        Equal(1L, f.Store.Load().StartCounts[2]);
+        await f.Engine.ControlAsync(2, "stop");
+        await f.Engine.RefreshAsync();
+        f.Client.StartFailureIndexes.Add(2);
+        try { await f.Engine.ControlAsync(2, "start"); } catch (IOException) { }
+        Equal(1L, f.Store.Load().StartCounts[2]);
+        await f.Restart();
+        Equal(1L, f.Store.Load().StartCounts[2]);
+    }
     public static async Task QuickStartPresets()
     {
         await using var fixture = await Fixture.Create();

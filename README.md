@@ -26,7 +26,7 @@
 
 ### 构建与发布约定
 
-本项目是 Windows .NET 应用，不是 Android APK。每次完成代码修改后，都应运行 `./build.ps1`，使用 Release 配置发布 win-x64 单文件可执行程序到 `dist/MuMuControl.exe`；若该程序正在运行导致文件被占用，新版本会生成在 `dist/release-next/MuMuControl.exe`。提交或交付修改时一并确认本次生成的可执行文件已更新。可通过 `-Runtime win-arm64` 指定 ARM64，或通过 `-OutputDirectory` 覆盖输出目录。
+本项目是 Windows .NET 应用，不是 Android APK。每次完成代码修改后，都应运行 `./build.ps1`，使用 Release 配置发布 win-x64 单文件可执行程序到 `dist/MuMuControl.exe`；脚本先构建到临时目录，成功后检查并关闭本项目正在运行的 MuMu Control，将新版本替换到 `dist/MuMuControl.exe` 并校验文件一致性，然后自动启动新构建的程序并检查进程未立即退出。提交或交付修改时一并确认本次生成的可执行文件已更新。可通过 `-Runtime win-arm64` 指定 ARM64，或通过 `-OutputDirectory` 覆盖输出目录。
 
 默认数据目录为 `%LOCALAPPDATA%\MumuControl`，其中 `state.json` 保存偏好、任务及自动停止记录。复制此目录即可备份配置。桌面页面缓存单独保存在其 `WebView2` 子目录中。
 

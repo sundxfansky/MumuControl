@@ -20,13 +20,15 @@ public static class ScheduleRules
     public static ScheduledTask Validate(ScheduledTask task, DateTimeOffset now)
     {
         if (task.VmIndex < 0 || task.VmIndex > 100000) throw new ArgumentException("模拟器编号无效。");
-        if (task.Action is not ("start" or "stop")) throw new ArgumentException("任务操作必须是启动或停止。");
-        if (task.Trigger is not ("once" or "daily")) throw new ArgumentException("任务类型必须是单次或每日。");
+        if (task.Action is not ("start" or "stop" or "restart")) throw new ArgumentException("任务操作必须是启动、停止或重启。");
+        if (task.Trigger is not ("once" or "daily" or "interval")) throw new ArgumentException("任务类型必须是单次、每日或按间隔重复。");
+        if (task.Trigger == "interval" && task.RepeatMinutes is not (>= 1 and <= 10080)) throw new ArgumentException("重复间隔应为 1～10080 分钟。");
         ValidateDuration(task.DurationMinutes);
-        if (task.Action == "stop" && task.DurationMinutes is not null)
-            throw new ArgumentException("停止任务不能附带倒计时。");
+        if (task.Action != "start" && task.DurationMinutes is not null)
+            throw new ArgumentException("只有启动任务可以附带倒计时。");
         DateTimeOffset next;
         if (task.Trigger == "daily") next = NextDaily(task.At, now);
+        else if (task.Trigger == "interval") next = DateTimeOffset.Parse(task.At, CultureInfo.InvariantCulture).ToUniversalTime();
         else if (!DateTimeOffset.TryParse(task.At, CultureInfo.InvariantCulture, DateTimeStyles.None, out next) || next <= now)
             throw new ArgumentException("请选择未来的执行时间。");
         return task with { NextRunAt = next.ToUniversalTime() };
@@ -79,7 +81,7 @@ public sealed class AppEngine : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(_document.Settings.ManagerPath))
             _document = _document with { Settings = _document.Settings with { ManagerPath = MuMuClient.DiscoverManager() ?? "" } };
         foreach (var task in _document.Tasks)
-            if (task.Id.Length > 64 || task.Action is not ("start" or "stop") || task.Trigger is not ("once" or "daily"))
+            if (task.Id.Length > 64 || task.Action is not ("start" or "stop" or "restart") || task.Trigger is not ("once" or "daily" or "interval"))
                 throw new InvalidDataException("配置中的计划任务格式无效。");
     }
 
@@ -103,6 +105,7 @@ public sealed class AppEngine : IAsyncDisposable
                 emulators = _vms.Where(vm => visibleIndexes is null || visibleIndexes.Contains(vm.Index)).Select(vm => new
                 {
                     vm.Index, vm.Name,
+                    startCount = _document.StartCounts.GetValueOrDefault(vm.Index),
                     status = _connected ? vm.Status : "unknown", vm.Pid, vm.AdbPort, vm.StartedAt,
                     uptimeSeconds = _connected && vm.StartedAt is {} since && vm.Status is "running" or "starting" ? (double?)Math.Max(0, (now - since).TotalSeconds) : null,
                     autoStopAt = _document.AutoStops.FirstOrDefault(a => a.VmIndex == vm.Index)?.DueAt
@@ -462,16 +465,43 @@ public sealed class AppEngine : IAsyncDisposable
     public async Task ControlAsync(int index, string action, int? durationMinutes = null, CancellationToken ct = default)
     {
         ScheduleRules.ValidateDuration(durationMinutes);
-        if (action is not ("start" or "stop" or "show" or "hide" or "home" or "back")) throw new ArgumentException("不支持的快捷操作。");
+        if (action is not ("start" or "stop" or "restart" or "show" or "hide" or "home" or "back")) throw new ArgumentException("不支持的快捷操作。");
         if (durationMinutes is not null && action != "start") throw new ArgumentException("只有启动操作可以附带倒计时。");
         await _gate.WaitAsync(ct);
-        try { await ControlLockedAsync(index, action, durationMinutes, ct); }
+        try
+        {
+            if (action == "restart")
+            {
+                await RefreshLockedAsync(ct);
+                if (!_vms.Any(vm => vm.Index == index && vm.Status == "running"))
+                    throw new InvalidOperationException("只有运行中的模拟器可以立即重启。");
+            }
+            await ControlLockedAsync(index, action, durationMinutes, ct);
+        }
         finally { _gate.Release(); }
     }
     private async Task ControlLockedAsync(int index, string action, int? durationMinutes, CancellationToken ct)
     {
         var vm = _vms.FirstOrDefault(v => v.Index == index) ?? throw new ArgumentException("未找到该模拟器，请刷新列表。");
         if (!_connected) throw new InvalidOperationException("MuMu 未连接，请先检查设置并刷新。");
+        if (action == "restart")
+        {
+            // Wait for shutdown to finish before launching; never race the two CLI commands.
+            await ControlLockedAsync(index, "stop", null, ct);
+            var wait = Stopwatch.StartNew();
+            while (true)
+            {
+                await RefreshLockedAsync(ct);
+                if (!_connected) throw new InvalidOperationException("重启期间连接中断，请检查模拟器状态。");
+                var current = _vms.FirstOrDefault(v => v.Index == index);
+                if (current is null) throw new InvalidOperationException("模拟器已不存在。");
+                if (current.Status == "stopped") break;
+                if (wait.Elapsed > TimeSpan.FromSeconds(90)) throw new TimeoutException("等待模拟器停止超时，本次重启未启动。");
+                await Task.Delay(1000, ct);
+            }
+            await ControlLockedAsync(index, "start", null, ct);
+            return;
+        }
         if (action == "start" && vm.Status == "stopping") throw new InvalidOperationException("模拟器正在停止，请稍后再启动。");
         if (action is "show" or "hide" or "home" or "back" && vm.Status is not ("running" or "starting"))
             throw new InvalidOperationException("请先启动该模拟器。");
@@ -488,7 +518,9 @@ public sealed class AppEngine : IAsyncDisposable
             if (action == "start" && durationMinutes is {} minutes)
                 timers.Add(new(index, now.AddMinutes(minutes), alreadyActive ? vm.Pid : 0, now));
             // Once MuMu accepted the command, a disconnected HTTP caller must not cancel persistence.
-            await CommitAsync(_document with { AutoStops = timers }, CancellationToken.None);
+            var counts = new Dictionary<int, long>(_document.StartCounts);
+            if (action == "start" && !alreadyActive) counts[index] = counts.GetValueOrDefault(index) + 1;
+            await CommitAsync(_document with { AutoStops = timers, StartCounts = counts }, CancellationToken.None);
             if (action == "stop" || durationMinutes is not null || !alreadyActive)
                 _unverifiedTimerRetryAt.Remove(index);
             lock (_viewLock)
@@ -504,7 +536,7 @@ public sealed class AppEngine : IAsyncDisposable
         }
         Log("info", $"#{index} {vm.Name}：{ActionName(action)}" + (durationMinutes is {} m ? $"，{m} 分钟后自动停止" : ""), index);
     }
-    private static string ActionName(string action) => action switch { "start" => "启动", "stop" => "停止", "show" => "显示窗口", "hide" => "隐藏窗口", "home" => "返回桌面", "back" => "返回", _ => action };
+    private static string ActionName(string action) => action switch { "start" => "启动", "stop" => "停止", "restart" => "重启", "show" => "显示窗口", "hide" => "隐藏窗口", "home" => "返回桌面", "back" => "返回", _ => action };
 
     public async Task SetAutoStopAsync(int index, int? minutes, CancellationToken ct = default)
     {
@@ -608,8 +640,8 @@ public sealed class AppEngine : IAsyncDisposable
                 if (!_connected && !missed) continue;
                 var claimed = task with
                 {
-                    Enabled = task.Trigger == "daily",
-                    NextRunAt = task.Trigger == "daily" ? ScheduleRules.NextDaily(task.At, now) : null,
+                    Enabled = task.Trigger != "once",
+                    NextRunAt = task.Trigger == "daily" ? ScheduleRules.NextDaily(task.At, now) : task.Trigger == "interval" ? now.AddMinutes(task.RepeatMinutes!.Value) : null,
                     LastRunAt = now,
                     LastResult = missed ? "已跳过：错过执行时间超过 5 分钟" : "执行中（若程序意外退出，请检查实例并手动重试）"
                 };
@@ -618,6 +650,7 @@ public sealed class AppEngine : IAsyncDisposable
                 try
                 {
                     await ControlLockedAsync(task.VmIndex, task.Action, task.DurationMinutes, ct);
+                    if (task.HideWindow && task.Action == "start") await ControlLockedAsync(task.VmIndex, "hide", null, ct);
                     await ReplaceTaskAsync(claimed with { LastResult = "执行成功" }, ct);
                 }
                 catch (OperationCanceledException) { throw; }

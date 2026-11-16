@@ -57,6 +57,8 @@
   const demo = new URLSearchParams(location.search).get('demo') === '1';
   let state = { emulators: [], tasks: [], settings: {}, connection: {}, metrics: {} };
   let token = '', auth = { initialized: false, authenticated: false, local: false, username: '' }, pollTimer = 0, polling = false, page = 'overview', filter = 'all', view = 'grid', logs = [];
+  let deviceSort = 'index', compactList = true;
+  try { compactList = localStorage.getItem('mumu-list-compact') !== 'false'; view = localStorage.getItem('mumu-view') === 'list' ? 'list' : 'grid'; deviceSort = localStorage.getItem('mumu-sort') === 'frequency' ? 'frequency' : 'index'; } catch {}
   let selectedDevice = null, previewDevice = null, previewTimer = 0, previewRequest = null, previewObjectUrl = null, previewGeneration = 0;
   let previewControl = false, previewFrameReady = false, previewGesture = null, previewInputRequest = null;
   let previewApps = [], previewAppsBusy = false;
@@ -73,7 +75,7 @@
   function safeDate(value) { if (value === null || value === undefined || value === '') return null; const d = new Date(value); return Number.isFinite(d.getTime()) ? d : null; }
   function dateText(value) { const d = safeDate(value); return d ? dateFormat.format(d) : '时间待定'; }
   function taskDate(task) { if (task.nextRunAt) return safeDate(task.nextRunAt); if (task.trigger === 'once') return safeDate(task.at); return null; }
-  function nextTasks() { return state.tasks.filter((t) => t.enabled && (!t.lastRunAt || t.trigger === 'daily') && taskDate(t)).sort((a, b) => taskDate(a) - taskDate(b)); }
+  function nextTasks() { return state.tasks.filter((t) => t.enabled && (!t.lastRunAt || t.trigger !== 'once') && taskDate(t)).sort((a, b) => taskDate(a) - taskDate(b)); }
   function deviceName(index) { return state.emulators.find((d) => String(d.index) === String(index))?.name || `模拟器 #${index}`; }
   function runtime(seconds) { seconds = Math.max(0, Math.floor(Number(seconds) || 0)); const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), s = seconds % 60; return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':'); }
   function uptime(device) {
@@ -161,10 +163,10 @@
     $('save-credentials').textContent = hasAccount ? '更新账户密码' : '创建账户';
     document.querySelector('.credential-panel').classList.toggle('hidden', !auth.local && !demo); document.querySelector('.startup-panel').classList.toggle('hidden', !auth.local && !demo); $('save-access').classList.toggle('hidden', !auth.local && !demo); document.querySelector('.local-proxy-note').classList.toggle('hidden', !auth.local && !demo);
   }
-  async function mutation(path, body = {}, method = 'POST') {
+  async function mutation(path, body = {}, method = 'POST', timeout) {
     if (demo) { toast('当前是界面演示模式，操作不会控制真实模拟器。'); return null; }
     if (!token) token = (await api('/api/bootstrap')).token;
-    return api(path, { method, body });
+    return api(path, { method, body, timeout });
   }
   function setConnection(connected, message) {
     $('connection-dot').className = connected ? 'connected' : 'error';
@@ -329,7 +331,11 @@
   function renderDevices() {
     const search = $('device-search').value.trim().toLocaleLowerCase();
     const devices = state.emulators.filter((d) => (filter === 'all' || d.status === filter) && (!search || String(d.name).toLocaleLowerCase().includes(search) || String(d.index).includes(search)));
-    const container = $('emulator-grid'), activeKey = focusKey(container); container.classList.toggle('list-view', view === 'list'); updateQuickActions();
+    devices.sort((a, b) => (deviceSort === 'frequency' ? (b.startCount || 0) - (a.startCount || 0) : 0) || a.index - b.index);
+    if (view === 'list' && compactList) stopThumbs();
+    $('list-density-control').classList.toggle('hidden', view !== 'list');
+    $('list-compact').checked = compactList;
+    const container = $('emulator-grid'), activeKey = focusKey(container); container.classList.toggle('list-view', view === 'list'); container.classList.toggle('compact-list', view === 'list' && compactList); updateQuickActions();
     if (!devices.length) {
       const restricted = !canManageUsers();
       container.replaceChildren(emptyState(state.emulators.length ? '没有找到符合条件的模拟器' : restricted ? '尚未分配模拟器' : '准备好连接你的 MuMu', state.emulators.length ? '尝试其他名称、编号，或切换状态筛选。' : restricted ? '请联系管理员分配可见模拟器，分配后会自动显示在这里。' : '安装并配置 MuMu 模拟器后，你的设备会出现在这里。', state.emulators.length ? '清除筛选' : '配置 MuMu 连接', state.emulators.length ? resetDeviceFilters : restricted ? null : () => navigate('settings'))); pruneThumbs(); return;
@@ -341,7 +347,7 @@
       const card = el('article', `device-card${busy ? ' is-busy' : ''}`); card.dataset.deviceIndex = String(d.index); card.setAttribute('aria-label', `${d.name}，${statusLabels[status] || '状态未知'}`); card.setAttribute('aria-busy', String(busy));
       const visual = el('div', `device-visual${running ? ' running' : ''}`);
       visual.append(el('span', `status-badge ${status}`, statusLabels[status] || '状态未知'));
-      if (running) { const monogram = el('span', 'device-monogram'); monogram.append(icon('monitor')); visual.append(monogram, thumbFor(d)); }
+      if (running && (view !== 'list' || !compactList)) { const monogram = el('span', 'device-monogram'); monogram.append(icon('monitor')); visual.append(monogram, thumbFor(d)); }
       else { const off = el('div', 'device-visual-stopped'); off.append(icon('power'), el('span', '', busy ? '正在处理' : '设备已停止')); visual.append(off); }
       if (running) {
         visual.append(button('画面与操控', 'preview-launch', 'monitor', () => openPreview(d)));
@@ -349,7 +355,9 @@
       }
       const body = el('div', 'device-body'), info = el('div', 'device-info'), name = el('div');
       const heading = el('h3', 'device-name', d.name || `MuMu 模拟器 ${d.index}`); heading.title = d.name || '';
-      name.append(heading, el('span', 'device-id', d.adbPort ? `ADB · 127.0.0.1:${d.adbPort}` : `MuMu Player · 实例 ${d.index}`));
+      name.append(heading);
+      if (view === 'list') { const details = el('div', 'list-device-meta'); details.append(el('span', `status-badge ${status}`, statusLabels[status] || '状态未知'), el('span', 'list-device-number', `#${String(d.index).padStart(2, '0')}`)); name.append(details); }
+      name.append(el('span', 'device-id', d.adbPort ? `ADB · 127.0.0.1:${d.adbPort}` : `MuMu Player · 实例 ${d.index}`));
       info.append(name, el('span', 'device-index', '#' + String(d.index).padStart(2, '0')));
       const runtimeRow = el('div', 'device-runtime'), runtimeLabel = el('span', 'runtime-label'); runtimeLabel.append(icon('clock'), document.createTextNode('本次运行'));
       const elapsed = uptime(d);
@@ -360,15 +368,30 @@
       const main = button(busy ? statusLabels[status] || '处理中…' : running ? '停止运行' : '启动模拟器', `button ${running ? 'stop' : 'start'}${busy ? ' busy' : ''}`, busy ? 'refresh' : running ? 'square' : 'play', () => runDevice(d, running ? 'stop' : 'start'));
       if (busy) main.classList.add('spinning');
       main.disabled = busy; actions.append(main);
-      const quick = button('30 分钟', 'button subtle quick30', 'clock', () => runDevice(d, 'start', 30)); quick.title = '启动并在 30 分钟后自动停止'; quick.disabled = busy; actions.append(quick);
+      if (running || pending.get(String(d.index)) === 'restart') {
+        const restartNow = button(pending.get(String(d.index)) === 'restart' ? '重启中…' : '立即重启', 'button subtle restart-now', 'refresh', () => runDevice(d, 'restart'));
+        restartNow.disabled = busy; restartNow.title = '关闭当前实例，等待退出后重新启动（清除当前自动停止倒计时）';
+        actions.append(restartNow);
+      }
+      const quick = button(view === 'list' ? '30' : '30 分钟', 'button subtle quick30', 'clock', () => runDevice(d, 'start', 30)); quick.title = '启动并在 30 分钟后自动停止'; quick.disabled = busy; actions.append(quick);
+      if (view === 'list') {
+        main.replaceChildren(document.createTextNode(busy ? statusLabels[status] : running ? '停止' : '启动'));
+        quick.replaceChildren(document.createTextNode('30'));
+        const sixty = button('60', 'button subtle quick60', null, () => runDevice(d, 'start', 60));
+        sixty.title = '启动并在 60 分钟后自动停止'; sixty.disabled = busy;
+        const repeating = state.tasks.find((t) => t.vmIndex === d.index && t.action === 'restart' && t.trigger === 'interval' && t.repeatMinutes === 60 && t.enabled);
+        const restart = button(repeating ? '取消60重启' : '60重启', 'button subtle restart60', null, () => toggleRestart(d, repeating));
+        restart.title = repeating ? '取消每 60 分钟重启' : '启动并每隔 60 分钟重启一次，需保持本程序运行'; restart.disabled = busy;
+        actions.append(sixty, restart);
+      }
       const schedule = button('', 'button subtle schedule', 'calendar', () => openTask(d.index)); schedule.title = '新建定时任务'; schedule.setAttribute('aria-label', `为 ${d.name} 创建定时任务`); actions.append(schedule);
       const more = button('', 'device-more', 'more', () => openDevice(d)); more.title = '更多操作'; more.setAttribute('aria-label', `${d.name} 的更多操作`); actions.append(more);
       body.append(actions); card.append(visual, body);
-      card.querySelectorAll('button').forEach((control) => { control.dataset.focusKey = `device-${d.index}-${control.classList.contains('preview-launch') ? 'preview' : control.classList.contains('thumb-save') ? 'save' : control === main ? 'main' : control === quick ? 'quick' : control === schedule ? 'schedule' : 'more'}`; });
+      card.querySelectorAll('button').forEach((control) => { control.dataset.focusKey = `device-${d.index}-${control.classList.contains('preview-launch') ? 'preview' : control.classList.contains('thumb-save') ? 'save' : control === main ? 'main' : control === quick ? 'quick' : control.classList.contains('restart-now') ? 'restart-now' : control.classList.contains('quick60') ? 'quick60' : control.classList.contains('restart60') ? 'restart60' : control === schedule ? 'schedule' : 'more'}`; });
       fragment.append(card);
     }
     container.replaceChildren(fragment);
-    pruneThumbs(); scheduleThumbs(0);
+    pruneThumbs(); if (view !== 'list' || !compactList) scheduleThumbs(0);
     restoreFocus(container, activeKey);
   }
   function updateQuickActions() { const d = state.emulators.find((vm) => String(vm.index) === $('quick-device').value); document.querySelectorAll('[data-quick]').forEach((b) => { const busy = Boolean(d && (pending.has(String(d.index)) || ['starting', 'stopping'].includes(d.status))); b.disabled = !d || busy; b.setAttribute('aria-busy', String(busy)); }); }
@@ -386,7 +409,7 @@
   function dropThumb(key) { const thumb = thumbs.get(key); if (!thumb) return; thumb.img.remove(); if (thumb.url) URL.revokeObjectURL(thumb.url); thumbs.delete(key); }
   function pruneThumbs() { for (const key of [...thumbs.keys()]) if (!state.emulators.some((d) => String(d.index) === key && d.status === 'running')) dropThumb(key); }
   function thumbSeconds() { return Math.max(1, Number(state.settings.previewIntervalSeconds) || 3); }
-  function scheduleThumbs(delay) { clearTimeout(thumbTimer); if (demo || !auth.authenticated) return; thumbTimer = setTimeout(refreshThumbs, delay ?? thumbSeconds() * 1000); }
+  function scheduleThumbs(delay) { clearTimeout(thumbTimer); if (demo || !auth.authenticated || (view === 'list' && compactList)) return; thumbTimer = setTimeout(refreshThumbs, delay ?? thumbSeconds() * 1000); }
   function thumbVisible(img) {
     if (!img.isConnected || page !== 'overview' || document.hidden) return false;
     const r = img.getBoundingClientRect(); return r.width > 0 && r.bottom > 0 && r.top < innerHeight;
@@ -432,13 +455,26 @@
     } catch (error) { toast(error.message, true); }
     finally { if (trigger) trigger.disabled = false; }
   }
+  async function toggleRestart(d, existing) {
+    const key = String(d.index); if (pending.has(key)) return;
+    pending.set(key, 'start'); renderDevices();
+    try {
+      if (existing) await mutation(`/api/tasks/${encodeURIComponent(existing.id)}`, undefined, 'DELETE');
+      else {
+        await mutation(`/api/emulators/${encodeURIComponent(d.index)}/start`, {});
+        await mutation('/api/tasks', { vmIndex: d.index, action: 'restart', trigger: 'interval', repeatMinutes: 60, at: new Date(Date.now() + 3600000).toISOString(), enabled: true });
+      }
+      if (!demo) toast(existing ? '已取消每 60 分钟重启' : '已启动并设置每 60 分钟重启；可再次点击取消，或在定时任务中删除。');
+    } catch (error) { toast(error.message, true); }
+    finally { pending.delete(key); await refreshState(); renderDevices(); }
+  }
   async function runDevice(d, action, durationMinutes) {
     const key = String(d.index); if (pending.has(key)) return;
     pending.set(key, action); renderDevices();
     try {
       const body = durationMinutes ? { durationMinutes } : {};
-      await mutation(`/api/emulators/${encodeURIComponent(d.index)}/${action}`, body);
-      if (!demo) toast(action === 'stop' ? `已发送停止指令：${d.name}` : durationMinutes ? `${d.name} 已启动，将在 ${durationMinutes} 分钟后停止。` : `已发送启动指令：${d.name}`);
+      await mutation(`/api/emulators/${encodeURIComponent(d.index)}/${action}`, body, 'POST', action === 'restart' ? 180000 : undefined);
+      if (!demo) toast(action === 'restart' ? `已重新启动：${d.name}` : action === 'stop' ? `已发送停止指令：${d.name}` : durationMinutes ? `${d.name} 已启动，将在 ${durationMinutes} 分钟后停止。` : `已发送启动指令：${d.name}`);
       await refreshState();
     } catch (error) { toast(error.message, true); }
     finally { pending.delete(key); renderDevices(); }
@@ -449,7 +485,7 @@
     for (const task of tasks) {
       const row = el('div', 'upcoming-item'), visual = el('span', `task-time-icon ${task.action === 'stop' ? 'stop' : ''}`);
       visual.append(icon(task.action === 'stop' ? 'square' : 'play'));
-      const detail = el('div', 'upcoming-detail'); detail.append(el('div', 'upcoming-name', `${task.action === 'stop' ? '停止' : '启动'} · ${deviceName(task.vmIndex)}`), el('div', 'upcoming-time', `${dateText(taskDate(task))}${task.trigger === 'daily' ? ' · 每天' : ''}`));
+      const detail = el('div', 'upcoming-detail'); detail.append(el('div', 'upcoming-name', `${task.action === 'stop' ? '停止' : task.action === 'restart' ? '重启' : '启动'} · ${deviceName(task.vmIndex)}`), el('div', 'upcoming-time', `${dateText(taskDate(task))}${task.trigger === 'daily' ? ' · 每天' : ''}`));
       row.append(visual, detail); if (task.durationMinutes) row.append(el('span', 'upcoming-duration', `${task.durationMinutes} 分钟`)); container.append(row);
     }
   }
@@ -459,11 +495,11 @@
     if (!state.tasks.length) { container.append(emptyState('把下一次运行安排好', '创建定时启动或停止任务，支持每天重复，以及启动后按时停止。', '新建任务', () => openTask())); return; }
     for (const task of [...state.tasks].sort((a, b) => (taskDate(a)?.getTime() || Infinity) - (taskDate(b)?.getTime() || Infinity))) {
       const row = el('div', 'task-row'); const visual = el('span', `task-time-icon ${task.action === 'stop' ? 'stop' : ''}`); visual.append(icon(task.action === 'stop' ? 'square' : 'play'));
-      const name = el('div', 'task-row-name', `${task.action === 'stop' ? '停止' : '启动'} · ${deviceName(task.vmIndex)}`);
-      name.append(el('small', '', task.durationMinutes ? `${task.durationMinutes} 分钟后自动停止` : task.trigger === 'daily' ? '每天重复执行' : '仅执行一次'));
-      const when = el('div', 'task-row-time', task.trigger === 'daily' ? `每天 ${task.at}` : dateText(task.at));
+      const name = el('div', 'task-row-name', `${task.action === 'stop' ? '停止' : task.action === 'restart' ? '重启' : '启动'} · ${deviceName(task.vmIndex)}`);
+      name.append(el('small', '', task.durationMinutes ? `${task.durationMinutes} 分钟后自动停止` : task.trigger === 'daily' ? '每天重复执行' : task.trigger === 'interval' ? `每 ${task.repeatMinutes} 分钟重复` : '仅执行一次'));
+      const when = el('div', 'task-row-time', task.trigger === 'daily' ? `每天 ${task.at}` : dateText(task.nextRunAt || task.at));
       if (task.lastRunAt) when.append(el('small', '', `上次 ${dateText(task.lastRunAt)}`));
-      let status = task.lastRunAt && task.trigger !== 'daily' ? '已执行' : !task.enabled ? '已暂停' : '待执行';
+      let status = task.lastRunAt && task.trigger === 'once' ? '已执行' : !task.enabled ? '已暂停' : '待执行';
       if (task.lastResult?.includes('已跳过')) status = '已跳过';
       const failed = task.lastResult && /失败|error|fail/i.test(task.lastResult); if (failed) status = '执行失败';
       const badge = el('span', `task-state${failed ? ' failed' : status === '已执行' ? ' completed' : status === '已暂停' ? ' paused' : status === '已跳过' ? ' skipped' : ''}`, status); if (task.lastResult) badge.title = task.lastResult;
@@ -500,7 +536,7 @@
   function openTask(index) {
     $('task-form').reset(); syncTaskDuration();
     fillDeviceSelect('task-device'); if (index !== undefined) $('task-device').value = index;
-    $('task-trigger').value = 'once'; $('task-time').type = 'datetime-local'; $('task-time').value = localInputDate(new Date(Date.now() + 5 * 60000));
+    $('task-trigger').value = 'once'; $('task-repeat-field').classList.add('hidden'); $('task-hide-window').checked = false; $('task-time').type = 'datetime-local'; $('task-time').value = localInputDate(new Date(Date.now() + 5 * 60000));
     $('task-time').min = localInputDate(new Date()); $('task-dialog').showModal();
   }
   function syncTaskDuration() {
@@ -808,8 +844,11 @@
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => $(b.dataset.close).close()));
   document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('click', (event) => { if (event.target !== dialog) return; const rect = dialog.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close(); }));
   document.querySelectorAll('dialog').forEach((dialog) => dialog.addEventListener('close', () => { if (dialog.contains($('toast-region'))) (document.querySelector('dialog[open]') || document.body).append($('toast-region')); }));
-  document.querySelectorAll('[data-view]').forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.view === view)); b.addEventListener('click', () => { view = b.dataset.view; document.querySelectorAll('[data-view]').forEach((n) => { n.classList.toggle('active', n === b); n.setAttribute('aria-pressed', String(n === b)); }); renderDevices(); }); });
+  document.querySelectorAll('[data-view]').forEach((b) => { b.classList.toggle('active', b.dataset.view === view); b.setAttribute('aria-pressed', String(b.dataset.view === view)); b.addEventListener('click', () => { view = b.dataset.view; try { localStorage.setItem('mumu-view', view); } catch {} document.querySelectorAll('[data-view]').forEach((n) => { n.classList.toggle('active', n === b); n.setAttribute('aria-pressed', String(n === b)); }); renderDevices(); }); });
   document.querySelectorAll('[data-filter]').forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.filter === filter)); b.addEventListener('click', () => { filter = b.dataset.filter; document.querySelectorAll('[data-filter]').forEach((n) => { n.classList.toggle('active', n === b); n.setAttribute('aria-pressed', String(n === b)); }); renderDevices(); }); });
+  $('list-compact').addEventListener('change', () => { compactList = $('list-compact').checked; try { localStorage.setItem('mumu-list-compact', String(compactList)); } catch {} renderDevices(); });
+  $('device-sort').value = deviceSort;
+  $('device-sort').addEventListener('change', () => { deviceSort = $('device-sort').value; try { localStorage.setItem('mumu-sort', deviceSort); } catch {} renderDevices(); });
   $('device-search').addEventListener('input', renderDevices);
   $('quick-device').addEventListener('change', updateQuickActions);
   document.querySelectorAll('[data-quick]').forEach((b) => b.addEventListener('click', () => { const d = state.emulators.find((vm) => String(vm.index) === $('quick-device').value); if (d) runDevice(d, 'start', Number(b.dataset.quick)); }));
@@ -817,7 +856,8 @@
   $('refresh-logs').addEventListener('click', loadLogs);
   $('task-duration').addEventListener('change', syncTaskDuration);
   document.querySelectorAll('input[name="action"]').forEach((input) => input.addEventListener('change', syncTaskDuration));
-  $('task-trigger').addEventListener('change', () => { const daily = $('task-trigger').value === 'daily', next = localInputDate(new Date(Date.now() + 5 * 60000)); $('task-time').type = daily ? 'time' : 'datetime-local'; if (daily) $('task-time').removeAttribute('min'); else $('task-time').min = localInputDate(new Date()); $('task-time').value = daily ? next.slice(-5) : next; });
+  $('task-trigger').addEventListener('change', () => { const trigger = $('task-trigger').value, daily = trigger === 'daily', interval = trigger === 'interval', custom = $('task-repeat').value === 'custom', next = localInputDate(new Date(Date.now() + 5 * 60000)); $('task-repeat-field').classList.toggle('hidden', !interval); $('task-custom-repeat-wrap').classList.toggle('hidden', !interval || !custom); $('task-time').type = daily ? 'time' : 'datetime-local'; if (daily) $('task-time').removeAttribute('min'); else $('task-time').min = localInputDate(new Date()); $('task-time').value = daily ? next.slice(-5) : next; });
+  $('task-repeat').addEventListener('change', () => $('task-custom-repeat-wrap').classList.toggle('hidden', $('task-repeat').value !== 'custom'));
   $('task-form').addEventListener('submit', async (event) => {
     event.preventDefault(); const form = event.currentTarget, submit = form.querySelector('[type="submit"]');
     if ($('task-device').value === '') { toast('请先连接 MuMu 并选择模拟器。', true); return; }
@@ -826,12 +866,27 @@
     if (trigger === 'once' && (!date || date.getTime() <= Date.now())) { toast('请选择未来的执行时间。', true); return; }
     const duration = $('task-duration').value === 'custom' ? Number($('task-custom-duration').value) : Number($('task-duration').value);
     if (action === 'start' && (!Number.isInteger(duration) || duration < 0 || duration > 10080)) { toast('运行时长须为 1 至 10080 分钟。', true); return; }
+    const repeatMinutes = $('task-repeat').value === 'custom' ? Number($('task-custom-repeat').value) : Number($('task-repeat').value);
+    if (trigger === 'interval' && (!Number.isInteger(repeatMinutes) || repeatMinutes < 1 || repeatMinutes > 10080)) { toast('重复间隔应为 1～10080 分钟。', true); return; }
     if (submit.disabled) return; setBusy(submit, true);
-    try { await mutation('/api/tasks', { vmIndex: Number($('task-device').value), action, trigger, at: trigger === 'once' ? date.toISOString() : $('task-time').value, durationMinutes: action === 'start' && duration ? duration : null, enabled: true }); if (!demo) toast('定时任务已创建'); $('task-dialog').close(); await refreshState(); }
+    try { await mutation('/api/tasks', { vmIndex: Number($('task-device').value), action, trigger, at: trigger === 'once' ? date.toISOString() : trigger === 'interval' ? new Date(Date.now() + repeatMinutes * 60000).toISOString() : $('task-time').value, repeatMinutes: trigger === 'interval' ? repeatMinutes : null, hideWindow: action === 'start' && $('task-hide-window').checked, durationMinutes: action === 'start' && duration ? duration : null, enabled: true }); if (!demo) toast('定时任务已创建'); $('task-dialog').close(); await refreshState(); }
     catch (error) { toast(error.message, true); } finally { setBusy(submit, false); }
   });
   $('settings-form').addEventListener('input', (event) => { if (!event.target.id.startsWith('setting-')) return; settingsDirty = true; $('settings-feedback').textContent = '有未保存的更改'; });
   $('settings-form').addEventListener('keydown', (event) => { if (event.key !== 'Enter' || event.target.tagName !== 'INPUT') return; if (event.target.closest('.credential-panel')) { event.preventDefault(); $('save-credentials').click(); } else if (event.target.closest('.access-panel')) { event.preventDefault(); $('save-access').click(); } });
+  $('hide-all-windows').addEventListener('click', async () => {
+    const button = $('hide-all-windows');
+    const targets = state.emulators.filter((vm) => vm && Number.isInteger(Number(vm.index)));
+    if (!targets.length) { toast('当前没有可隐藏的模拟器窗口', true); return; }
+    setBusy(button, true, true);
+    try {
+      if (demo) { toast('当前是界面演示模式，不会执行真实操作。'); return; }
+      const results = await Promise.allSettled(targets.map((vm) => mutation(`/api/emulators/${encodeURIComponent(vm.index)}/action`, { action: 'hide' })));
+      const failed = results.filter((result) => result.status === 'rejected').length;
+      const succeeded = results.length - failed;
+      toast(failed ? `已隐藏 ${succeeded} 个窗口，${failed} 个操作失败。` : `已隐藏 ${succeeded} 个模拟器窗口。`, failed > 0);
+    } finally { setBusy(button, false, true); }
+  });
   $('settings-form').addEventListener('submit', async (event) => {
     event.preventDefault(); const submit = event.currentTarget.querySelector('[type="submit"]'); if (submit.disabled) return; setBusy(submit, true);
     try {

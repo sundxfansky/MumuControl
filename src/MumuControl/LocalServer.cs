@@ -370,6 +370,7 @@ public sealed class LocalServer : IAsyncDisposable
                     {
                         case "start": await _engine.ControlAsync(index, "start", input.DurationMinutes, ct); break;
                         case "stop": await _engine.ControlAsync(index, "stop", ct: ct); break;
+                        case "restart": await _engine.ControlAsync(index, "restart", ct: ct); break;
                         case "auto-stop": await _engine.SetAutoStopAsync(index, input.DurationMinutes, ct); break;
                         case "action": await _engine.ControlAsync(index, input.Action ?? "", ct: ct); break;
                         default: await ErrorAsync(context, 404, "接口不存在。"); return;

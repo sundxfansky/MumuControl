@@ -30,6 +30,7 @@
 | POST | `/api/quick-start/run` | `{id}`，id 为当前账户预设；返回 `{results:[{vmIndex,status,message}]}`。status 为 started/skipped/failed/warning；启动成功但隐藏窗口失败时返回 warning。已运行实例跳过且保留倒计时，单台启动失败继续其他实例，同账户并发执行被拒绝 |
 | POST | `/api/emulators/{index}/start` | `{ "durationMinutes": 30 }`；可省略 durationMinutes |
 | POST | `/api/emulators/{index}/stop` | `{}` |
+| POST | `/api/emulators/{index}/restart` | `{}`；仅运行中的实例可用，等待关闭完成再启动，清除当前自动停止倒计时。 |
 | POST | `/api/emulators/{index}/auto-stop` | `{ "durationMinutes": 60 }`；null 取消倒计时 |
 | POST | `/api/emulators/{index}/action` | `{ "action": "show" }`；show/hide/home/back |
 | GET | `/api/emulators/{index}/thumbnail?size=320` | 实时画面 JPEG，经 MuMu 渲染器接口读取；size 为长边像素 64–1280，默认 320 |

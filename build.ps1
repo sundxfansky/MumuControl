@@ -34,33 +34,50 @@ else {
     $publishDirectory = [System.IO.Path]::GetFullPath((Join-Path $projectDirectory $OutputDirectory))
 }
 
-$defaultPublishDirectory = [System.IO.Path]::GetFullPath((Join-Path $projectDirectory 'dist'))
-$targetExecutable = Join-Path $publishDirectory 'MuMuControl.exe'
-if ($publishDirectory -eq $defaultPublishDirectory -and (Test-Path -LiteralPath $targetExecutable)) {
-    $locked = $false
-    try {
-        $probe = [System.IO.File]::Open($targetExecutable, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        $probe.Dispose()
-    }
-    catch [System.IO.IOException] {
-        $locked = $true
-    }
-    if ($locked) {
-        $publishDirectory = Join-Path $defaultPublishDirectory 'release-next'
-        Write-Host "当前 dist\MuMuControl.exe 正在运行，新版本改发到 dist\release-next\MuMuControl.exe。"
-    }
-}
+$stagingDirectory = Join-Path $publishDirectory ('.build-' + [Guid]::NewGuid().ToString('N'))
 
 Write-Host '发布 MuMu Control（内嵌本地服务、Web 界面及 .NET 运行时）…'
-& $dotnetExecutable publish $projectFile --configuration $Configuration --runtime $Runtime --self-contained true --output $publishDirectory -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=embedded
+& $dotnetExecutable publish $projectFile --configuration $Configuration --runtime $Runtime --self-contained true --output $stagingDirectory -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=embedded
 if ($LASTEXITCODE -ne 0) {
     throw "发布失败，退出码：$LASTEXITCODE"
 }
 
-$executable = Join-Path $publishDirectory 'MuMuControl.exe'
-if (-not (Test-Path -LiteralPath $executable)) {
-    throw "发布命令已结束，但未找到 $executable"
+$stagedExecutable = Join-Path $stagingDirectory 'MuMuControl.exe'
+if (-not (Test-Path -LiteralPath $stagedExecutable)) {
+    throw "发布命令已结束，但未找到 $stagedExecutable"
 }
 
+# Only stop this checkout's application, after a successful build is available.
+$projectPrefix = [System.IO.Path]::GetFullPath($projectDirectory).TrimEnd('\') + '\'
+$publishPrefix = $publishDirectory.TrimEnd('\') + '\'
+foreach ($instance in @(Get-Process -Name MuMuControl -ErrorAction SilentlyContinue)) {
+    $instancePath = $instance.Path
+    if (-not $instancePath) { continue }
+    if ($instancePath.StartsWith($projectPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $instancePath.StartsWith($publishPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "关闭运行中的应用：$instancePath（PID $($instance.Id)）"
+        if ($instance.CloseMainWindow()) { $null = $instance.WaitForExit(3000) }
+        if (-not $instance.HasExited) { Stop-Process -InputObject $instance -Force }
+        if (-not $instance.WaitForExit(10000)) { throw "等待应用退出超时：$instancePath" }
+    }
+}
+
+Get-ChildItem -LiteralPath $stagingDirectory | Copy-Item -Destination $publishDirectory -Recurse -Force
+$executable = Join-Path $publishDirectory 'MuMuControl.exe'
+if ((Get-FileHash -LiteralPath $executable).Hash -ne (Get-FileHash -LiteralPath $stagedExecutable).Hash) {
+    throw '替换后的可执行文件与本次构建不一致。'
+}
+$resolvedStaging = [System.IO.Path]::GetFullPath($stagingDirectory)
+if (-not $resolvedStaging.StartsWith($publishPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+    -not ([System.IO.Path]::GetFileName($resolvedStaging)).StartsWith('.build-')) {
+    throw '构建临时目录不在预期范围内，拒绝清理。'
+}
+Remove-Item -LiteralPath $resolvedStaging -Recurse -Force
+
 Write-Host "已生成：$executable"
+$launchedApp = Start-Process -FilePath $executable -WorkingDirectory $publishDirectory -WindowStyle Normal -PassThru
+if ($launchedApp.WaitForExit(3000)) {
+    throw "新构建的程序启动后已退出，退出码：$($launchedApp.ExitCode)。请检查应用日志。"
+}
+Write-Host "已启动新版本：$executable（PID $($launchedApp.Id)）"
 Write-Host '桌面界面使用系统 Microsoft Edge WebView2 运行时；无桌面运行可使用 --headless。'

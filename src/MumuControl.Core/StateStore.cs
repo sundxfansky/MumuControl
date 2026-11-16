@@ -42,13 +42,14 @@ public sealed class StateStore(string directory)
         if (new FileInfo(path).Length > 2 * 1024 * 1024) throw new InvalidDataException("配置文件过大。");
         var state = JsonSerializer.Deserialize<StateDocument>(File.ReadAllText(path), AppJson.Options)
             ?? throw new InvalidDataException("配置为空。");
-        if (state.Version != 1 || state.Settings is null || state.Tasks is null || state.AutoStops is null || state.QuickStarts is null || state.QuickStartPresets is null || state.QuickStartSelections is null)
+        if (state.StartCounts is null || state.StartCounts.Any(pair => pair.Key < 0 || pair.Value < 0) || state.Version != 1 || state.Settings is null || state.Tasks is null || state.AutoStops is null || state.QuickStarts is null || state.QuickStartPresets is null || state.QuickStartSelections is null)
             throw new InvalidDataException("不支持的配置格式。");
         if (state.Tasks.Count > 500 || state.Tasks.Any(t => t is null || string.IsNullOrWhiteSpace(t.Id) || t.Id.Length > 64
-            || t.VmIndex is < 0 or > 100000 || t.Action is not ("start" or "stop") || t.Trigger is not ("once" or "daily")
-            || t.DurationMinutes is < 1 or > 10080 || t.Action == "stop" && t.DurationMinutes is not null
+            || t.VmIndex is < 0 or > 100000 || t.Action is not ("start" or "stop" or "restart") || t.Trigger is not ("once" or "daily" or "interval")
+            || t.DurationMinutes is < 1 or > 10080 || t.Action != "start" && t.DurationMinutes is not null
             || t.Trigger == "daily" && !TimeOnly.TryParseExact(t.At, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
-            || t.Trigger == "once" && !DateTimeOffset.TryParse(t.At, CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            || t.Trigger == "once" && !DateTimeOffset.TryParse(t.At, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            || t.Trigger == "interval" && t.RepeatMinutes is not (>= 1 and <= 10080))
             || state.Tasks.Select(t => t.Id).Distinct(StringComparer.Ordinal).Count() != state.Tasks.Count
             || state.AutoStops.Any(a => a is null || a.VmIndex is < 0 or > 100000 || a.Pid < 0 || a.Attempts < 0)
             || state.AutoStops.Select(a => a.VmIndex).Distinct().Count() != state.AutoStops.Count)

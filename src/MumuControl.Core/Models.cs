@@ -75,6 +75,8 @@ public sealed record ScheduledTask
     public string Action { get; init; } = "start";
     public string Trigger { get; init; } = "once";
     public string At { get; init; } = "";
+    public int? RepeatMinutes { get; init; }
+    public bool HideWindow { get; init; }
     public int? DurationMinutes { get; init; }
     public bool Enabled { get; init; } = true;
     public DateTimeOffset? NextRunAt { get; init; }
@@ -90,6 +92,7 @@ public sealed record LogEntry(DateTimeOffset At, string Level, string Message, i
 public sealed record StateDocument
 {
     public int Version { get; init; } = 1;
+    public Dictionary<int, long> StartCounts { get; init; } = [];
     public AppSettings Settings { get; init; } = new();
     public List<ScheduledTask> Tasks { get; init; } = [];
     public List<AutoStop> AutoStops { get; init; } = [];

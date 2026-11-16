@@ -228,12 +228,20 @@ const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIW
       assert.ok(await page.locator('.toast.error').count());
       slowOperation = false;
     });
+    await check('immediate restart is available only for running devices', async () => {
+      assert.equal(await page.locator('[data-device-index="1"] .restart-now').count(), 0);
+      await page.locator('[data-device-index="0"] .restart-now').click();
+      await page.waitForFunction(() => !document.querySelector('[data-device-index="0"] .restart-now').disabled);
+      assert.equal(requests.filter(r => r.name === '/api/emulators/0/restart' && r.method === 'POST').length, 1);
+    });
     await check('stable focus when polled devices reorder', async () => {
       await page.locator('[data-device-index="1"] .schedule').focus();
-      state.emulators.reverse();
+      await page.locator('#device-sort').selectOption('frequency');
+      state.emulators.find(d => d.index === 5).startCount = 10;
+      await page.locator('[data-device-index="1"] .schedule').focus();
       await page.waitForFunction(() => document.querySelector('.device-card').dataset.deviceIndex === '5');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.focusKey), 'device-1-schedule');
-      state.emulators.reverse();
+      await page.locator('#device-sort').selectOption('index');
     });
     await check('schedule modes, custom validation and submit', async () => {
       await page.locator('[data-action="open-task"]').first().click();
@@ -249,6 +257,43 @@ const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIW
       await page.waitForFunction(() => !document.querySelector('#task-dialog').open);
       const task = requests.find(r => r.name === '/api/tasks');
       assert.equal(task.body.action, 'stop'); assert.equal(task.body.trigger, 'daily'); assert.equal(task.body.durationMinutes, null);
+    });
+    await check('compact shortcuts, no thumbnails, and interval restart', async () => {
+      await page.locator('[data-view="list"]').click();
+      assert.equal(await page.locator('.device-visual:visible').count(), 0);
+      assert.equal(await page.locator('#emulator-grid img').count(), 0);
+      await page.locator('[data-device-index="1"] .quick60').click();
+      await page.waitForFunction(() => !document.querySelector('[data-device-index="1"] .quick60').disabled);
+      assert.equal(requests.filter(r => r.name === '/api/emulators/1/start').at(-1).body.durationMinutes, 60);
+      await page.locator('[data-device-index="1"] .restart60').click();
+      await page.waitForFunction(() => !document.querySelector('[data-device-index="1"] .restart60').disabled);
+      const task = requests.filter(r => r.name === '/api/tasks').at(-1).body;
+      assert.equal(task.action, 'restart'); assert.equal(task.repeatMinutes, 60); assert.equal(task.trigger, 'interval');
+      await page.locator('[data-device-index="1"] .schedule').click();
+      await page.locator('input[name="action"][value="restart"]').check();
+      await page.locator('#task-trigger').selectOption('interval');
+      await page.locator('#task-repeat').selectOption('custom');
+      await page.locator('#task-custom-repeat').fill('45');
+      await page.locator('#task-form [type="submit"]').click();
+      await page.waitForFunction(() => !document.querySelector('#task-dialog').open);
+      assert.equal(requests.filter(r => r.name === '/api/tasks').at(-1).body.repeatMinutes, 45);
+      await page.locator('[data-view="grid"]').click();
+    });
+    await check('list density toggles previews and keeps every row full width', async () => {
+      await page.locator('[data-view="list"]').click();
+      assert.equal(await page.locator('#list-density-control').isVisible(), true);
+      for (const compact of [false, true]) {
+        await page.locator('#list-compact').setChecked(compact);
+        assert.equal(await page.locator('[data-device-index="0"] .device-visual').isVisible(), !compact);
+        assert.equal(await page.evaluate(() => localStorage.getItem('mumu-list-compact')), String(compact));
+        const widths = await page.locator('#emulator-grid').evaluate(grid => ({ parent: grid.getBoundingClientRect().width, rows: [...grid.querySelectorAll('.device-card')].map(row => row.getBoundingClientRect().width) }));
+        assert.ok(widths.rows.every(width => Math.abs(width - widths.parent) < 2));
+        await noOverflow();
+        fs.mkdirSync(path.join(root, '.testdata-ui-validation'), { recursive: true });
+        await page.screenshot({ path: path.join(root, '.testdata-ui-validation', compact ? 'list-compact.png' : 'list-comfortable.png'), fullPage: true });
+      }
+      await page.locator('[data-view="grid"]').click();
+      assert.equal(await page.locator('#list-density-control').isVisible(), false);
     });
     await check('dialog escape, background click and stopped controls', async () => {
       await page.locator('[data-device-index="1"] .device-more').click();
@@ -312,7 +357,7 @@ const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAACXBIW
         await page.setViewportSize({ width, height: 900 });
         for (const section of ['overview', 'tasks', 'logs', 'settings']) { await nav(section); await noOverflow(); }
         await nav('overview');
-        for (const view of ['list', 'grid']) { await page.locator(`[data-view="${view}"]`).click(); await noOverflow(); }
+        for (const view of ['list', 'grid']) { await page.locator(`[data-view="${view}"]`).click(); await noOverflow(); if (view === 'list') { await page.locator('#list-compact').uncheck(); await noOverflow(); await page.locator('#list-compact').check(); } }
         await page.locator('#configure-quick-start').click(); await noOverflow(); await page.keyboard.press('Escape');
         for (const dialog of ['task', 'apk']) {
           await page.locator(`[data-action="open-${dialog}"]`).first().click(); await noOverflow(); await page.keyboard.press('Escape');
